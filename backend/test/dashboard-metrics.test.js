@@ -103,10 +103,11 @@ const RESOLVERS = [
   'invoiceIdentityKey', 'invoiceBelongsToJob', 'resolveJobInvoiceRecord',
   'sgrReportPaymentKey', 'sgrReportPaymentDate', 'sgrReportChainPayments',
   'sgrReportLastPaid', 'sgrReportPaymentDocument', 'sgrPaymentsReportModelScoped', 'sgrPaymentsReportModel',
+  'sgrPaymentKind', 'sgrJobForInvoice',
 ];
 const EXPORTS = RESOLVERS.concat([
   'sgrJhbDateKey', 'sgrJhbMonthKey', 'sgrJhbNowMonthKey', 'sgrMonthKeyShift',
-  'sgrLegacyIdTimestampMs', 'sgrJobCreatedMs', 'sgrSalespersonKey', 'sgrSalesmanOfMonth',
+  'sgrLegacyIdTimestampMs', 'sgrJobCreatedMs', 'sgrSalespersonKey', 'sgrSalesmanOfMonth', 'sgrSalesmanOfMonthPaid',
   'sgrDashboardInvoiceRows', 'sgrDashboardRevenue', 'sgrDashboardOutstanding', 'sgrDashboardFinancials',
   'sgrRecentJobs', 'sgrToCents0', 'sgrRands',
 ]);
@@ -351,6 +352,47 @@ section('7. Recent Jobs — 10 newest by resolved creation date, deterministic')
   eq(JSON.stringify(A.sgrRecentJobs(scope(JOBS, HOL), 10).map(x => x.job.num)), JSON.stringify(['SNS-00239']), 'Holdings list');
 }
 
+section('7b. Salesman of the Month (2026-11-29) — closed, invoiced and paid only');
+{
+  const sig = finFor(SIG), hol = finFor(HOL);
+  const sp = A.sgrSalesmanOfMonthPaid(sig.rows, NOV);
+  // INV-00223 (Ockert, R1,150.00, R920.00 quote deposit) + INV-00151 (" ockert  smit ", R1,150.00 paid)
+  eq(sp.winner && sp.winner.name, 'Ockert Smit', 'winner is the salesperson with invoiced AND paid sales');
+  eq(sp.winner.count, 2, 'two paid sales (INV-00223 deposit, INV-00151 full)');
+  eq(sp.winner.valueC, 230000, 'value = invoiced amount of paid sales R2,300.00');
+  eq(sp.winner.paidC, 207000, 'paid R2,070.00 — the quote deposit counts as money received');
+  eq(sp.winner.pct, 90, 'Percentage Covered 90%');
+  ok(!sp.ranked.some(g => g.key === 'janique bettini'), 'jobs created / quotes won without a paid invoice do not rank');
+  ok(!sp.ranked.some(g => g.key === 'reinhart smit'), 'INV-00150 issued but unpaid does not rank');
+  eq(sp.unpaid.count, 3, 'unpaid issued invoices (INV-00150, INV-00170 credit-note only, INV-00190) reported, not ranked');
+  ok(sp.winner.valueC <= sig.revenue.byMonthC[NOV], 'salesman total never exceeds Monthly Revenue');
+  ok(!sp.winner.invoices.some(i => i.number === 'INV-00160' || i.number === 'INV-00180' || i.number === 'INV-00140'), 'drafts, undated and other-month invoices excluded');
+  const h = A.sgrSalesmanOfMonthPaid(hol.rows, NOV);
+  eq(h.winner, null, 'Holdings: no salesperson on the paid invoice → no winner');
+  eq(h.unassigned.count, 1, 'Holdings paid invoice shown as unassigned');
+  eq(A.sgrSalesmanOfMonthPaid(sig.rows, '2026-10').winner, null, 'October paid invoice has no salesperson → no winner');
+
+  // ranked by VALUE, not by count; payment credit counts, credit notes do not
+  const mk = (num, sp, value, payments, extra) => Object.assign({ id: 'r' + num, num, co: 2, client: 'C' + num, salesperson: sp, value,
+    invoiceNum: 'INV-' + num, invoiceDate: '2026-11-12', stage: 9, status: 'invoiced', payments }, extra || {});
+  const jobs2 = [
+    mk('901', 'Many Small', 100, [pay('job', 10, '2026-11-13')]),
+    mk('902', 'Many Small', 100, [pay('job', 10, '2026-11-13')]),
+    mk('903', 'Many Small', 100, [pay('job', 10, '2026-11-13')]),
+    mk('904', 'One Big', 5000, [pay('job', 500, '2026-11-13')]),
+    mk('905', 'Credit Only', 9000, [pay('job', 9000, '2026-11-13', { method: 'Credit' })]),
+    mk('906', 'Pay Credit', 800, [pay('job', 800, '2026-11-13', { method: 'Payment credit', _entryKind: 'payment_credit_in' })]),
+    mk('907', '', 300, [], { quoteNum: 'SQ-00907' }),
+  ];
+  const quotes2 = [{ id: 'q907', num: 'SQ-00907', co: 2, client: 'C907', salesperson: 'Quote Rep', payments: [pay('quote', 50, '2026-11-01')] }];
+  const rows2 = A.sgrDashboardInvoiceRows(jobs2, quotes2, []);
+  const sp2 = A.sgrSalesmanOfMonthPaid(rows2, NOV);
+  eq(sp2.winner.name, 'One Big', 'one R5,000 paid sale beats three R100 paid sales');
+  ok(!sp2.ranked.some(g => g.name === 'Credit Only'), 'a credit-note-only invoice is not a paid sale');
+  ok(sp2.ranked.some(g => g.name === 'Pay Credit' && g.paidC === 80000), 'payment credit (customer money on account) counts as paid');
+  ok(sp2.ranked.some(g => g.name === 'Quote Rep' && g.paidC === 5000), 'no job salesperson → source quote salesperson; quote deposit counts');
+}
+
 section('8. Purity — nothing is mutated');
 {
   eq(JSON.stringify([JOBS, INVS, CNS, QUOTES]), snapshot, 'inputs byte-identical after every call');
@@ -365,7 +407,8 @@ section('9. Source shape — the shipped Dashboard reads only the shared models'
   const chart = extractFunction(SRC, 'RevenueChart');
   ok(!/inCurrentMonth\(\s*j\.id\s*\)/.test(DASH_CODE), 'no inCurrentMonth(j.id) in code');
   ok(!/\|\|\s*j\.id\s*\)/.test(DASH_CODE) && !/new Date\(\s*j\.id\s*\)/.test(DASH_CODE + chart), 'no row id used as a date fallback');
-  ok(/sgrSalesmanOfMonth\(visibleJobs/.test(DASH), 'Salesman card uses sgrSalesmanOfMonth');
+  ok(/sgrSalesmanOfMonthPaid\(_fin\.rows, _curMonthKey\)/.test(DASH), 'Salesman card uses sgrSalesmanOfMonthPaid on the revenue rows');
+  ok(!/sgrSalesmanOfMonth\(visibleJobs/.test(DASH_CODE), 'Salesman card no longer ranks jobs created');
   ok(/sgrDashboardFinancials\(visibleJobs, visibleQuotes, visibleAccInvoices, visibleCreditNotes\)/.test(DASH), 'one financial model, company-scoped inputs');
   ok(/_revByMonthC\[_curMonthKey\]/.test(DASH) && /<RevenueChart revenueByMonthC=\{_revByMonthC\}/.test(DASH), 'card and chart read the same revenue result');
   ok(!/j\.stage\)\s*\|\|\s*j\.invoiceNum/.test(DASH + chart), 'no stage-only revenue rule left');

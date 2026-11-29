@@ -21635,26 +21635,26 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
   const convPct        = monthQuotes.length>0 ? Math.round(monthConverted.length/monthQuotes.length*100) : 0;
   const convColor      = convPct>=75 ? '#10b981' : convPct>=50 ? '#0000ff' : convPct>=25 ? '#f59e0b' : '#ED0101';
   const convMsg        = convPct>=75 ? '🔥 Outstanding — keep it up!' : convPct>=50 ? '💪 Strong — push for more' : convPct>=25 ? '📈 Building momentum' : '🚀 Let’s win more quotes';
-  /* ── Salesman of the Month (2026-11-10) ──────────────────────────────────
-     Ranked by job COUNT (then value, then name) over company-visible jobs
-     CREATED in this Johannesburg month — see sgrSalesmanOfMonth. The creation
-     date comes from sgrJobCreatedMs: a legacy timestamp id first, then the
-     server's createdAt. It used to be inCurrentMonth(j.id), which silently
-     dropped every job created on the server since the relational cutover
-     (their id is a plain PK — SNS-00236 is 448 → 1 Jan 1970). Names group
-     case-insensitively; unassigned jobs are shown, never ranked. */
-  const _sp = sgrSalesmanOfMonth(visibleJobs, _curMonthKey);
+  /* ── Salesman of the Month (2026-11-29) ──────────────────────────────────
+     Sales that were CLOSED, INVOICED AND PAID: issued invoices dated (issue
+     date, Johannesburg) in this month that have received a deposit or full
+     payment, credited to the job's salesperson and ranked by their VALUE —
+     see sgrSalesmanOfMonthPaid. Reads the SAME canonical invoice rows as the
+     Monthly Revenue card (_fin.rows), so the salesman's total is always part
+     of Monthly Revenue. Quotes made / jobs opened no longer count.
+     (Previously: jobs CREATED this month, ranked by count — sgrSalesmanOfMonth.) */
+  const _sp = sgrSalesmanOfMonthPaid(_fin.rows, _curMonthKey);
   const _spMoney = c => 'R ' + sgrRands(c).toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2});
   const _spUnassigned = _sp.unassigned.count
     ? ' · ' + _sp.unassigned.count + ' unassigned' : '';
   const topSalesman      = _sp.winner ? _sp.winner.name : '—';
   const topSalesmanSub   = _sp.winner
-    ? _sp.winner.count + ' job' + (_sp.winner.count!==1?'s':'') + ' · ' + _spMoney(_sp.winner.valueC)
+    ? _sp.winner.count + ' paid sale' + (_sp.winner.count!==1?'s':'') + ' · ' + _spMoney(_sp.winner.valueC) + ' invoiced'
       + ' · ' + _curMonthLabel + _spUnassigned
-    : (_sp.unassigned.count ? 'No assigned jobs this month' + _spUnassigned : 'No jobs created this month');
-  // Percentage Covered — Salesman of the Month ONLY (2026-11-23): money
-  // received ÷ value of his jobs created this month (sgrSalesmanPaidCoverage).
-  const _spCov      = _sp.winner ? sgrSalesmanPaidCoverage(visibleJobs, visibleQuotes, visibleAccInvoices, _curMonthKey, _sp.winner.key) : null;
+    : (_sp.unassigned.count ? 'No assigned paid sales this month' + _spUnassigned : 'No invoiced & paid sales this month');
+  // Percentage Covered — Salesman of the Month ONLY (2026-11-29): money
+  // received ÷ invoiced value of his paid sales this month (sgrSalesmanOfMonthPaid).
+  const _spCov      = _sp.winner ? { count:_sp.winner.count, valueC:_sp.winner.valueC, paidC:_sp.winner.paidC, pct:_sp.winner.pct } : null;
   const _spCovPct   = _spCov && _spCov.pct!=null ? _spCov.pct : null;
   const _spCovColor = _spCovPct==null ? '#9ca3af' : _spCovPct>=75 ? '#10b981' : _spCovPct>=50 ? '#0000ff' : _spCovPct>=25 ? '#f59e0b' : '#ED0101';
   // ── Revenue (incl. VAT) — ONE result for the card and the 6-month chart ──
@@ -21733,7 +21733,7 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
                 <p className="text-sm font-black" style={{color:_spCovColor}}>{_spCovPct==null?'—':_spCovPct+'%'}</p>
               </div>
               <div className="bg-gray-100 rounded-full h-1.5 overflow-hidden mt-1"><div className="h-1.5 rounded-full transition-all" style={{width:(_spCovPct||0)+'%',background:_spCovColor}}/></div>
-              <p className="text-[10px] text-gray-400 mt-1">{_spMoney(_spCov.paidC)} paid of {_spMoney(_spCov.valueC)}</p>
+              <p className="text-[10px] text-gray-400 mt-1">{_spMoney(_spCov.paidC)} paid of {_spMoney(_spCov.valueC)} invoiced</p>
             </div>
           )}
         </KpiCard>}
@@ -32582,6 +32582,83 @@ function sgrSalesmanPaidCoverage(jobs, quotes, accInvoices, monthKey, salesKey){
   return { count, valueC, paidC, pct };
 }
 
+/* SALESMAN OF THE MONTH — CLOSED, INVOICED AND PAID (2026-11-29).
+   Replaces the jobs-created rule above on the card (sgrSalesmanOfMonth and
+   sgrSalesmanPaidCoverage are kept, unused by the card, for reference/tests).
+   A sale counts ONLY when it was closed, invoiced and paid:
+     • an ISSUED invoice (not draft, not void) — the canonical invoice rows the
+       Monthly Revenue card uses, in the Johannesburg month of its ISSUE DATE,
+       so the salesman's total is always a part of Monthly Revenue;
+     • that has received money — a deposit or the full amount. Money received
+       is every positive receipt in the invoice's chain (source quote ∪ job ∪
+       invoice, so a deposit taken on the quote before invoicing counts), plus
+       payment credit moved onto it (customer money paid on account / an
+       overpayment elsewhere) less payment credit moved off it. Credit-note
+       credit and refunds are NOT money received. Each payment counts ONCE
+       across all rows (same keys as Reports).
+   The sale belongs to the salesperson on the job; if the job has none, the
+   invoice's own salesperson, then the source quote's. Names group exactly as
+   before (trim, collapse spaces, ignore case). Ranked by the VALUE of paid
+   sales (invoice payable incl. VAT), then number of sales, then name. Paid
+   invoices with no salesperson are shown as `unassigned`, never ranked.
+   Read-only: nothing here writes state. */
+function sgrInvoiceRowSalesperson(r, jobs, quotes){
+  if(!r) return '';
+  const pick = (...vals)=>{ for(const v of vals){ const s = String(v===null||v===undefined ? '' : v).trim(); if(s) return s; } return ''; };
+  const qs = (quotes||[]).filter(Boolean);
+  if(r._isManual){
+    const inv = r._inv || {};
+    const job = sgrJobForInvoice(inv, (jobs||[]).filter(Boolean));
+    const q = resolveQuoteForInvoice(inv, qs) || (job ? resolveQuoteForJob(job, qs) : null);
+    return pick(job && job.salesperson, inv.salesperson, q && q.salesperson);
+  }
+  const q = resolveQuoteForJob(r, qs);
+  return pick(r.salesperson, r._issued && r._issued.salesperson, q && q.salesperson);
+}
+function sgrSaleReceivedCents(p){
+  if(!p) return 0;
+  const k = sgrPaymentKind(p), c = sgrToCents0(p.amount);
+  if(k==='receipt') return c > 0 ? c : 0;                         // money received
+  if(k==='payment_credit_in' || k==='payment_credit_out') return c; // customer money moved between documents
+  return 0;                                                          // credit-note credit, refunds
+}
+function sgrSalesmanOfMonthPaid(rows, monthKey){
+  const groups = new Map();
+  const unassigned = { count:0, valueC:0, paidC:0 };
+  const unpaid = { count:0, valueC:0 };
+  const seenKeys = new Set(), seenObjs = new Set();
+  (rows||[]).forEach(r=>{
+    if(!r || r.isDraft || r.monthKey!==monthKey) return;
+    let receivedC = 0;
+    (r.payments||[]).forEach(p=>{
+      if(!p || seenObjs.has(p)) return;
+      const k = sgrReportPaymentKey(p);
+      if(k!==null){ if(seenKeys.has(k)) return; seenKeys.add(k); }
+      seenObjs.add(p);
+      receivedC += sgrSaleReceivedCents(p);
+    });
+    receivedC = Math.max(0, receivedC);
+    const valueC = r.payableC || 0;
+    if(receivedC <= 0){ unpaid.count++; unpaid.valueC += valueC; return; }
+    const key = sgrSalespersonKey(r.salesperson);
+    if(!key){ unassigned.count++; unassigned.valueC += valueC; unassigned.paidC += receivedC; return; }
+    const display = String(r.salesperson).trim().replace(/\s+/g,' ');
+    if(!groups.has(key)) groups.set(key, { key, count:0, valueC:0, paidC:0, invoices:[], variants:new Map() });
+    const g = groups.get(key);
+    g.count++; g.valueC += valueC; g.paidC += receivedC;
+    g.invoices.push({ number: r.number, valueC, paidC: receivedC });
+    g.variants.set(display, (g.variants.get(display)||0) + 1);
+  });
+  const ranked = [...groups.values()].map(g=>{
+    const name = [...g.variants.entries()].sort((a,b)=>
+      ((sgrIsTitleCased(b[0])?1:0)-(sgrIsTitleCased(a[0])?1:0)) || (b[1]-a[1]) || a[0].localeCompare(b[0])
+    )[0][0];
+    const pct = g.valueC>0 ? Math.min(100, Math.round(g.paidC/g.valueC*100)) : null;
+    return { key:g.key, name, count:g.count, valueC:g.valueC, paidC:g.paidC, pct, invoices:g.invoices };
+  }).sort((a,b)=> (b.valueC-a.valueC) || (b.count-a.count) || a.name.localeCompare(b.name));
+  return { monthKey, winner: ranked[0] || null, ranked, unassigned, unpaid };
+}
+
 /* THE CANONICAL INVOICE ROWS — sgrPaymentsReportModelScoped's own rows, so the
    dashboard sees exactly the invoices Reports sees: one row per issued
    accounting invoice, plus one per job invoice no accounting record
@@ -32607,6 +32684,9 @@ function sgrDashboardInvoiceRows(jobs, quotes, accInvoices){
       payableC: r._payableC,
       paidC: r._paidC,
       outstandingC: r._outstandingC,
+      // 2026-11-29 — Salesman of the Month reads these (sgrSalesmanOfMonthPaid).
+      salesperson: sgrInvoiceRowSalesperson(r, jobs, quotes),
+      payments: r._payments || [],
     };
   });
 }
