@@ -21652,9 +21652,10 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
     ? _sp.winner.count + ' paid sale' + (_sp.winner.count!==1?'s':'') + ' · ' + _spMoney(_sp.winner.valueC) + ' invoiced'
       + ' · ' + _curMonthLabel + _spUnassigned
     : (_sp.unassigned.count ? 'No assigned paid sales this month' + _spUnassigned : 'No invoiced & paid sales this month');
-  // Percentage Covered — Salesman of the Month ONLY (2026-11-29): money
-  // received ÷ invoiced value of his paid sales this month (sgrSalesmanOfMonthPaid).
-  const _spCov      = _sp.winner ? { count:_sp.winner.count, valueC:_sp.winner.valueC, paidC:_sp.winner.paidC, pct:_sp.winner.pct } : null;
+  // Percentage Closed — Salesman of the Month ONLY (2026-11-29): of the quotes
+  // made under his/her name this month, the share closed AND invoiced
+  // (sgrSalesmanQuoteClose). 100 quotes, 60 invoiced → 60%.
+  const _spCov      = _sp.winner ? sgrSalesmanQuoteClose(visibleQuotes, _fin.rows, _curMonthKey, _sp.winner.key) : null;
   const _spCovPct   = _spCov && _spCov.pct!=null ? _spCov.pct : null;
   const _spCovColor = _spCovPct==null ? '#9ca3af' : _spCovPct>=75 ? '#10b981' : _spCovPct>=50 ? '#0000ff' : _spCovPct>=25 ? '#f59e0b' : '#ED0101';
   // ── Revenue (incl. VAT) — ONE result for the card and the 6-month chart ──
@@ -21729,11 +21730,11 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
           {_spCov&&(
             <div className="mt-2 pt-2 border-t border-gray-100">
               <div className="flex items-baseline justify-between gap-2">
-                <p className="text-[10px] font-semibold text-gray-400 uppercase tracking-wide">Percentage Covered</p>
+                <p className="text-[10px] font-semibold text-gray-400 uppercase tracking-wide">Percentage Closed</p>
                 <p className="text-sm font-black" style={{color:_spCovColor}}>{_spCovPct==null?'—':_spCovPct+'%'}</p>
               </div>
               <div className="bg-gray-100 rounded-full h-1.5 overflow-hidden mt-1"><div className="h-1.5 rounded-full transition-all" style={{width:(_spCovPct||0)+'%',background:_spCovColor}}/></div>
-              <p className="text-[10px] text-gray-400 mt-1">{_spMoney(_spCov.paidC)} paid of {_spMoney(_spCov.valueC)} invoiced</p>
+              <p className="text-[10px] text-gray-400 mt-1">{_spCov.closed} of {_spCov.made} quote{_spCov.made!==1?'s':''} closed &amp; invoiced · {_curMonthLabel}</p>
             </div>
           )}
         </KpiCard>}
@@ -32602,18 +32603,43 @@ function sgrSalesmanPaidCoverage(jobs, quotes, accInvoices, monthKey, salesKey){
    sales (invoice payable incl. VAT), then number of sales, then name. Paid
    invoices with no salesperson are shown as `unassigned`, never ranked.
    Read-only: nothing here writes state. */
-function sgrInvoiceRowSalesperson(r, jobs, quotes){
-  if(!r) return '';
+// The invoice row's salesperson AND its source quote (2026-11-29: the quote is
+// what Percentage Closed counts as "closed and invoiced").
+function sgrInvoiceRowSource(r, jobs, quotes){
+  if(!r) return { salesperson:'', quote:null };
   const pick = (...vals)=>{ for(const v of vals){ const s = String(v===null||v===undefined ? '' : v).trim(); if(s) return s; } return ''; };
   const qs = (quotes||[]).filter(Boolean);
   if(r._isManual){
     const inv = r._inv || {};
     const job = sgrJobForInvoice(inv, (jobs||[]).filter(Boolean));
     const q = resolveQuoteForInvoice(inv, qs) || (job ? resolveQuoteForJob(job, qs) : null);
-    return pick(job && job.salesperson, inv.salesperson, q && q.salesperson);
+    return { salesperson: pick(job && job.salesperson, inv.salesperson, q && q.salesperson), quote: q || null };
   }
   const q = resolveQuoteForJob(r, qs);
-  return pick(r.salesperson, r._issued && r._issued.salesperson, q && q.salesperson);
+  return { salesperson: pick(r.salesperson, r._issued && r._issued.salesperson, q && q.salesperson), quote: q || null };
+}
+function sgrInvoiceRowSalesperson(r, jobs, quotes){ return sgrInvoiceRowSource(r, jobs, quotes).salesperson; }
+/* SALESMAN OF THE MONTH — PERCENTAGE CLOSED (2026-11-29). Of the quotes made
+   under the salesperson's name (quote.salesperson, same name grouping) and
+   dated in this Johannesburg month — the month rule of the Percentage
+   Converted card — the share that has been CLOSED AND INVOICED: the quote is
+   the source of an ISSUED invoice row (not draft; voids have no row), through
+   its job or directly. The invoice may be dated in any month, so a quote made
+   this month and invoiced next month counts once it is invoiced.
+   100 quotes made, 60 closed → 60%. Read-only. */
+function sgrSalesmanQuoteClose(quotes, rows, monthKey, salesKey){
+  if(!salesKey) return null;
+  const invoiced = new Set();
+  (rows||[]).forEach(r=>{ if(r && !r.isDraft && r.quote) invoiced.add(r.quote); });
+  let made = 0, closed = 0;
+  (quotes||[]).forEach(q=>{
+    if(!q || sgrSalespersonKey(q.salesperson)!==salesKey) return;
+    if(sgrJhbMonthKey(q.date)!==monthKey) return;
+    made++;
+    if(invoiced.has(q)) closed++;
+  });
+  const pct = made>0 ? Math.min(100, Math.round(closed/made*100)) : null;
+  return { made, closed, pct };
 }
 function sgrSaleReceivedCents(p){
   if(!p) return 0;
@@ -32685,7 +32711,7 @@ function sgrDashboardInvoiceRows(jobs, quotes, accInvoices){
       paidC: r._paidC,
       outstandingC: r._outstandingC,
       // 2026-11-29 — Salesman of the Month reads these (sgrSalesmanOfMonthPaid).
-      salesperson: sgrInvoiceRowSalesperson(r, jobs, quotes),
+      ...(()=>{ const src = sgrInvoiceRowSource(r, jobs, quotes); return { salesperson: src.salesperson, quote: src.quote }; })(),
       payments: r._payments || [],
     };
   });

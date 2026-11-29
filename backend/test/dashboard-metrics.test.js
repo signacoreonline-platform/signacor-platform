@@ -107,7 +107,7 @@ const RESOLVERS = [
 ];
 const EXPORTS = RESOLVERS.concat([
   'sgrJhbDateKey', 'sgrJhbMonthKey', 'sgrJhbNowMonthKey', 'sgrMonthKeyShift',
-  'sgrLegacyIdTimestampMs', 'sgrJobCreatedMs', 'sgrSalespersonKey', 'sgrSalesmanOfMonth', 'sgrSalesmanOfMonthPaid',
+  'sgrLegacyIdTimestampMs', 'sgrJobCreatedMs', 'sgrSalespersonKey', 'sgrSalesmanOfMonth', 'sgrSalesmanOfMonthPaid', 'sgrSalesmanQuoteClose',
   'sgrDashboardInvoiceRows', 'sgrDashboardRevenue', 'sgrDashboardOutstanding', 'sgrDashboardFinancials',
   'sgrRecentJobs', 'sgrToCents0', 'sgrRands',
 ]);
@@ -393,6 +393,42 @@ section('7b. Salesman of the Month (2026-11-29) — closed, invoiced and paid on
   ok(sp2.ranked.some(g => g.name === 'Quote Rep' && g.paidC === 5000), 'no job salesperson → source quote salesperson; quote deposit counts');
 }
 
+section('7c. Percentage Closed — quotes closed & invoiced ÷ quotes made (2026-11-29)');
+{
+  const Q = (id, num, sp, date, extra) => Object.assign({ id, num, co: 2, client: 'C' + num, salesperson: sp, date, payments: [] }, extra || {});
+  const J = (id, num, quoteNum, invoiceNum) => ({ id, num, co: 2, client: 'C' + quoteNum, salesperson: 'Janique Bettini', value: 1150,
+    quoteNum, invoiceNum: invoiceNum || null, invoiceDate: invoiceNum ? '2026-12-02' : null, stage: invoiceNum ? 9 : 5, status: invoiceNum ? 'invoiced' : 'deposit_received', payments: [] });
+  const I = (id, number, jobNum, status, extra) => Object.assign({ id, number, co: 2, contactName: 'X', reference: jobNum, jobNum,
+    date: '2026-12-02', status, lineItems: [line(1000)], payments: [] }, extra || {});
+  const quotes = [
+    Q('qa', 'SQ-01', 'Janique Bettini', '2026-11-03', { status: 'converted', convertedJobId: 'ja' }),   // job + issued accounting invoice → closed
+    Q('qb', 'SQ-02', 'janique  bettini', '2026-11-04', { status: 'converted', convertedJobId: 'jb' }),  // job-only invoice → closed
+    Q('qc', 'SQ-03', 'Janique Bettini', '2026-11-05', { status: 'converted', convertedJobId: 'jc' }),   // draft invoice → not closed
+    Q('qd', 'SQ-04', 'Janique Bettini', '2026-11-06', { status: 'sent' }),                              // not won
+    Q('qe', 'SQ-05', 'Janique Bettini', '2026-11-07', { status: 'converted', convertedJobId: 'je' }),   // invoice cancelled (void) → not closed
+    Q('qf', 'SQ-06', 'Janique Bettini', '2026-11-08', { status: 'approved' }),                          // invoiced directly (quoteId) → closed
+    Q('qg', 'SQ-07', 'Janique Bettini', '2026-10-30', { status: 'converted', convertedJobId: 'jg' }),   // October quote — not in November
+    Q('qh', 'SQ-08', 'Ockert Smit', '2026-11-09', { status: 'converted', convertedJobId: 'jh' }),       // someone else's quote
+  ];
+  const jobs = [J('ja', 'SNS-901', 'SQ-01', 'INV-901'), J('jb', 'SNS-902', 'SQ-02', 'INV-902'), J('jc', 'SNS-903', 'SQ-03', 'INV-903'),
+                // cancelInvoice releases the job's invoice link, so the job no longer carries INV-905
+                J('je', 'SNS-905', 'SQ-05', null), J('jg', 'SNS-907', 'SQ-07', 'INV-907'), J('jh', 'SNS-908', 'SQ-08', 'INV-908')];
+  const invs = [I(901, 'INV-901', 'SNS-901', 'sent'), I(903, 'INV-903', 'SNS-903', 'draft'), I(905, 'INV-905', 'SNS-905', 'void'),
+                I(906, 'INV-906', null, 'sent', { quoteId: 'qf', reference: 'SQ-06' }), I(907, 'INV-907', 'SNS-907', 'sent'), I(908, 'INV-908', 'SNS-908', 'sent')];
+  const rows = A.sgrDashboardInvoiceRows(jobs, quotes, invs);
+  const c = A.sgrSalesmanQuoteClose(quotes, rows, NOV, 'janique bettini');
+  eq(c.made, 6, 'six November quotes under her name (name variants grouped; October and other reps excluded)');
+  eq(c.closed, 3, 'three closed & invoiced (accounting invoice, job-only invoice, direct quote invoice)');
+  eq(c.pct, 50, '3 of 6 → 50%');
+  eq(A.sgrSalesmanQuoteClose(quotes, rows, NOV, 'ockert smit').pct, 100, 'Ockert 1 of 1 → 100%');
+  eq(A.sgrSalesmanQuoteClose(quotes, rows, NOV, 'nobody').pct, null, 'no quotes made → no percentage');
+  eq(A.sgrSalesmanQuoteClose(quotes, rows, NOV, ''), null, 'no salesperson → null');
+  const hundred = [];
+  for (let i = 0; i < 100; i++) hundred.push(Q('h' + i, 'SQ-H' + i, 'Janique Bettini', '2026-11-10'));
+  const fakeRows = hundred.slice(0, 60).map(q => ({ isDraft: false, quote: q }));
+  eq(A.sgrSalesmanQuoteClose(hundred, fakeRows, NOV, 'janique bettini').pct, 60, '100 quotes made, 60 closed → 60%');
+}
+
 section('8. Purity — nothing is mutated');
 {
   eq(JSON.stringify([JOBS, INVS, CNS, QUOTES]), snapshot, 'inputs byte-identical after every call');
@@ -409,6 +445,8 @@ section('9. Source shape — the shipped Dashboard reads only the shared models'
   ok(!/\|\|\s*j\.id\s*\)/.test(DASH_CODE) && !/new Date\(\s*j\.id\s*\)/.test(DASH_CODE + chart), 'no row id used as a date fallback');
   ok(/sgrSalesmanOfMonthPaid\(_fin\.rows, _curMonthKey\)/.test(DASH), 'Salesman card uses sgrSalesmanOfMonthPaid on the revenue rows');
   ok(!/sgrSalesmanOfMonth\(visibleJobs/.test(DASH_CODE), 'Salesman card no longer ranks jobs created');
+  ok(/sgrSalesmanQuoteClose\(visibleQuotes, _fin\.rows, _curMonthKey, _sp\.winner\.key\)/.test(DASH), 'Percentage Closed = quotes closed & invoiced ÷ quotes made');
+  ok(/Percentage Closed/.test(DASH) && !/Percentage Covered</.test(DASH), 'block relabelled Percentage Closed');
   ok(/sgrDashboardFinancials\(visibleJobs, visibleQuotes, visibleAccInvoices, visibleCreditNotes\)/.test(DASH), 'one financial model, company-scoped inputs');
   ok(/_revByMonthC\[_curMonthKey\]/.test(DASH) && /<RevenueChart revenueByMonthC=\{_revByMonthC\}/.test(DASH), 'card and chart read the same revenue result');
   ok(!/j\.stage\)\s*\|\|\s*j\.invoiceNum/.test(DASH + chart), 'no stage-only revenue rule left');
