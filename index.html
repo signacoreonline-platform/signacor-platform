@@ -21502,25 +21502,28 @@ function Header({ page, onMenu, onLogout, user, onSave, saveMsg, lastSaved, logo
 /* ═══════════════════════════════════════════
    CHARTS
 ═══════════════════════════════════════════ */
-function RevenueChart({ revenueByMonthC={} }) {
+function RevenueChart({ revenueByMonthC={}, endMonthKey=null }) {
   const ref=useRef(null);
   useEffect(()=>{
+    // 2026-11-29: endMonthKey = the month picked on the Percentage Converted
+    // strip (null = this month). The window ends there and its bar is darker.
     // 2026-11-10: bars come from the SAME sgrDashboardRevenue result as the
     // Monthly Revenue card (issued invoices by Johannesburg issue month), so
     // the current-month bar always equals the card. Window unchanged: May–Oct
     // 2026, then the trailing six months ending this month.
     const ANCHOR_MONTHS=6;
-    const nowKey=sgrJhbNowMonthKey();
+    const nowKey=endMonthKey||sgrJhbNowMonthKey();
     const firstKey = nowKey<='2026-10' ? '2026-05' : sgrMonthKeyShift(nowKey, -(ANCHOR_MONTHS-1));
     const months=[];
     for(let i=0;i<ANCHOR_MONTHS;i++){
       const k=sgrMonthKeyShift(firstKey,i);
-      months.push({m:sgrMonthKeyLabel(k,{month:'short'}), rev:sgrRands(revenueByMonthC[k]||0)});
+      months.push({k, m:sgrMonthKeyLabel(k,{month:'short'}), rev:sgrRands(revenueByMonthC[k]||0)});
     }
     const hasData=months.some(b=>b.rev>0);
-    const chart=new Chart(ref.current,{type:'bar',data:{labels:months.map(m=>m.m),datasets:[{label:'Revenue',data:months.map(m=>m.rev),backgroundColor:hasData?'#0000ffcc':'#cbd5e133',borderRadius:5}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>`R ${ctx.raw.toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2})}`}}},scales:{y:{ticks:{callback:v=>`R${(v/1000).toFixed(0)}k`,font:{size:10}},grid:{color:'#f1f5f9'}},x:{ticks:{font:{size:11}},grid:{display:false}}}}});
+    const barColors = months.map(b=> !hasData ? '#cbd5e133' : (endMonthKey && b.k===endMonthKey) ? '#06065c' : '#0000ffcc');
+    const chart=new Chart(ref.current,{type:'bar',data:{labels:months.map(m=>m.m),datasets:[{label:'Revenue',data:months.map(m=>m.rev),backgroundColor:barColors,borderRadius:5}]},options:{responsive:true,maintainAspectRatio:false,plugins:{legend:{display:false},tooltip:{callbacks:{label:ctx=>`R ${ctx.raw.toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2})}`}}},scales:{y:{ticks:{callback:v=>`R${(v/1000).toFixed(0)}k`,font:{size:10}},grid:{color:'#f1f5f9'}},x:{ticks:{font:{size:11}},grid:{display:false}}}}});
     return ()=>chart.destroy();
-  },[revenueByMonthC]);
+  },[revenueByMonthC, endMonthKey]);
   return <canvas ref={ref}/>;
 }
 
@@ -21535,20 +21538,31 @@ function StatusDonut({ jobs }) {
   return <canvas ref={ref}/>;
 }
 
-function MonthlyConversionStrip({ data }) {
+function MonthlyConversionStrip({ data, onSelect }) {
   if (!data.length) return null;
+  // 2026-11-29: click a past or current month to show the Dashboard for that
+  // month (onSelect(monthKey)). The SELECTED month carries the coloured
+  // border; this month keeps a dashed border when another month is selected.
+  // Future months are not clickable.
   return (
     <div className="bg-white rounded-2xl border border-gray-200 p-4 flex flex-col" style={{minHeight:'140px'}}>
       <div className="flex items-center justify-between mb-3 flex-wrap gap-1">
-        <h3 className="text-sm font-bold" style={{color:'#06065c'}}>📅 Percentage Converted — Every Month Since the Start</h3>
+        <h3 className="text-sm font-bold" style={{color:'#06065c'}}>📅 Percentage Converted — Every Month Since the Start <span className="text-[10px] font-normal text-gray-400">· click a month to view its dashboard</span></h3>
         <span className="text-xs text-gray-400">{data[0]&&`${data[0].label} '${String(data[0].year).slice(2)} – ${data[data.length-1].label} '${String(data[data.length-1].year).slice(2)}`}</span>
       </div>
       <div className="flex gap-2 flex-1 items-end">
         {data.map(m=>{
           const color = m.pct==null ? '#d1d5db' : m.pct>=75?'#10b981':m.pct>=50?'#0000ff':m.pct>=25?'#f59e0b':'#ED0101';
+          const clickable = !!onSelect && !m.isFuture;
           return (
-            <div key={m.ym} className="flex flex-col items-center justify-end rounded-xl p-2"
-              style={{flex:'1 1 0', minWidth:0, border: m.isCurrent?`2px solid ${color}`:'1px solid #e5e7eb', background: m.isCurrent?`${color}14`:'#fafafa'}}>
+            <div key={m.ym} className={`flex flex-col items-center justify-end rounded-xl p-2 ${clickable?'cursor-pointer hover:shadow-md transition-shadow':''}`}
+              role={clickable?'button':undefined} tabIndex={clickable?0:undefined}
+              title={clickable ? `Show the dashboard for ${m.label} ${m.year}` : undefined}
+              onClick={clickable ? ()=>onSelect(m.key) : undefined}
+              onKeyDown={clickable ? (e=>{ if(e.key==='Enter'||e.key===' '){ e.preventDefault(); onSelect(m.key); } }) : undefined}
+              style={{flex:'1 1 0', minWidth:0, opacity: m.isFuture?0.6:1,
+                border: m.isSelected?`2px solid ${color}`:(m.isCurrent?'1px dashed #9ca3af':'1px solid #e5e7eb'),
+                background: m.isSelected?`${color}14`:'#fafafa'}}>
               <p className="text-[10px] font-black" style={{color}}>{m.pct==null?'—':m.pct+'%'}</p>
               <div className="w-full bg-gray-100 rounded-full overflow-hidden mt-1 flex flex-col justify-end" style={{height:'56px'}}>
                 <div className="w-full rounded-full transition-all" style={{height:(m.pct||0)+'%', background:color}}/>
@@ -21577,12 +21591,22 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
   const visibleQuotes    = (quotes||[]).filter(q=>belongsToUserCompany(q,user));
   const visibleAccInvoices = (accInvoices||[]).filter(i=>belongsToUserCompany(i,user));
   const visibleCreditNotes = (creditNotes||[]).filter(c=>belongsToUserCompany(c,user));
-  // ── Current-month scope ── Dashboard financial figures reflect only this month.
+  // ── Month scope ── Dashboard financial figures reflect ONE month.
   // 2026-11-10: the month is the Africa/Johannesburg calendar month
   // (sgrJhbMonthKey), whatever the browser's own time zone.
+  // 2026-11-29: the month can be picked on the Percentage Converted strip;
+  // _curMonthKey is then the SELECTED month and every monthly figure below
+  // (revenue, conversion, Salesman of the Month, Quotes Made/Accepted, the
+  // revenue chart) follows it. Active Jobs, Jobs by Status, Recent Jobs and the
+  // Quotes/Jobs/Invoices panel always show today. View-only state: nothing is
+  // saved, and a reload returns to this month.
   const _now = new Date();
-  const _curMonthKey = sgrJhbNowMonthKey();
+  const _nowMonthKey = sgrJhbNowMonthKey();
+  const [_selMonthKey, _setSelMonthKey] = useState(null);
+  const _curMonthKey = (_selMonthKey && _selMonthKey < _nowMonthKey) ? _selMonthKey : _nowMonthKey;
+  const _isPastMonth = _curMonthKey !== _nowMonthKey;
   const _curMonthLabel = sgrMonthKeyLabel(_curMonthKey);
+  const _nowMonthLabel = sgrMonthKeyLabel(_nowMonthKey);
   const inCurrentMonth = d => sgrJhbMonthKey(d) === _curMonthKey;
   // One canonical financial picture for every money figure on this page.
   const _fin = sgrDashboardFinancials(visibleJobs, visibleQuotes, visibleAccInvoices, visibleCreditNotes);
@@ -21594,9 +21618,13 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
   // (after Apr 2027), it becomes a normal trailing-12-months-ending-today
   // window, so the strip keeps rolling forward from then on.
   const monthlyConversion = (()=>{
-    const ymOf = d => { const dt=new Date(d); return isNaN(dt) ? null : dt.getFullYear()*12+dt.getMonth(); };
+    // 2026-11-29: Johannesburg month (sgrJhbMonthKey), same as the cards, so a
+    // pill and the dashboard it opens always show the same numbers.
+    const ymOfKey = k => k ? (+k.slice(0,4))*12 + (+k.slice(5,7)-1) : null;
+    const ymOf = d => ymOfKey(sgrJhbMonthKey(d));
     const stamped = visibleQuotes.map(q=>({ q, ym: ymOf(q.date) })).filter(x=>x.ym!=null);
-    const nowYM   = _now.getFullYear()*12 + _now.getMonth();
+    const nowYM   = ymOfKey(_nowMonthKey);
+    const selYM   = ymOfKey(_curMonthKey);
     const PILL_COUNT = 12;
     const anchorStartYM = 2026*12 + 4; // May 2026
     const anchorEndYM   = anchorStartYM + PILL_COUNT - 1; // Apr 2027
@@ -21609,8 +21637,10 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
       const mConverted = mQuotes.filter(q=>q.status==='converted');
       const pct = mQuotes.length>0 ? Math.round(mConverted.length/mQuotes.length*100) : null;
       out.push({
-        ym, label: new Date(y,m,1).toLocaleString('default',{month:'short'}), year:y,
-        pct, total:mQuotes.length, converted:mConverted.length, isCurrent: ym===nowYM
+        ym, key: y + '-' + String(m+1).padStart(2,'0'),
+        label: new Date(y,m,1).toLocaleString('default',{month:'short'}), year:y,
+        pct, total:mQuotes.length, converted:mConverted.length,
+        isCurrent: ym===nowYM, isSelected: ym===selYM, isFuture: ym>nowYM
       });
     }
     return out;
@@ -21693,7 +21723,16 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
       <ConsistencyPanel quotes={visibleQuotes} jobs={visibleJobs} accInvoices={visibleAccInvoices} creditNotes={visibleCreditNotes}/>
 
       {/* Monthly Conversion strip — sits directly below the hero banner */}
-      {isAdmin&&<MonthlyConversionStrip data={monthlyConversion}/>}
+      {isAdmin&&<MonthlyConversionStrip data={monthlyConversion} onSelect={k=>_setSelMonthKey(k===_nowMonthKey?null:k)}/>}
+
+      {/* 2026-11-29: viewing a past month — say so, and offer the way back */}
+      {_isPastMonth&&(
+        <div className="rounded-2xl px-4 py-2.5 flex items-center gap-3 flex-wrap" style={{background:'#e6e6ff',border:'1px solid #9999ff'}}>
+          <span className="text-sm font-bold" style={{color:'#06065c'}}>📅 Viewing {_curMonthLabel}</span>
+          <span className="text-xs text-gray-600 flex-1">Revenue, conversion, Salesman of the Month, quotes and the revenue chart are for {_curMonthLabel}. Active Jobs, Jobs by Status and Recent Jobs show today.</span>
+          <button onClick={()=>_setSelMonthKey(null)} className="text-xs font-bold px-3 py-1.5 rounded-lg text-white whitespace-nowrap" style={{background:'#0000ff'}}>Back to {_nowMonthLabel}</button>
+        </div>
+      )}
 
       {/* KPIs — admin sees financials; assistant sees job-only stats */}
       <div className={`grid gap-3 ${isAdmin?'grid-cols-2 lg:grid-cols-4':'grid-cols-2 lg:grid-cols-3'}`}>
@@ -21709,7 +21748,7 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
             return 'R ' + total.toLocaleString('en-ZA', {minimumFractionDigits:2, maximumFractionDigits:2});
           })()}
           sub={_curMonthLabel+' (incl. VAT)'} accent="text-brand-500"/>}
-        <KpiCard       icon="💼" label="Active Jobs"       value={active}     sub="In pipeline"     accent="text-brand-500"/>
+        <KpiCard       icon="💼" label="Active Jobs"       value={active}     sub={_isPastMonth?'In pipeline · today':'In pipeline'}     accent="text-brand-500"/>
         {isAdmin&&(
           <div className="rounded-2xl border-2 p-4 flex flex-col justify-between" style={{borderColor:convColor,background:`linear-gradient(135deg, ${convColor}14 0%, #ffffff 70%)`}}>
             <div className="flex items-start gap-3">
@@ -21746,13 +21785,13 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
       <div className={`grid gap-4 ${isAdmin?'grid-cols-1 lg:grid-cols-5':'grid-cols-1'}`}>
         {isAdmin&&(
           <div className="lg:col-span-3 bg-white rounded-2xl border border-gray-200 p-4">
-            <h3 className="text-sm font-bold mb-3" style={{color:'#06065c'}}>Total Revenue — Last 6 Months</h3>
-            <div className="h-52"><RevenueChart revenueByMonthC={_revByMonthC}/></div>
+            <h3 className="text-sm font-bold mb-3" style={{color:'#06065c'}}>{_isPastMonth ? 'Total Revenue — 6 Months to '+_curMonthLabel : 'Total Revenue — Last 6 Months'}</h3>
+            <div className="h-52"><RevenueChart revenueByMonthC={_revByMonthC} endMonthKey={_isPastMonth?_curMonthKey:null}/></div>
             {_revUndated.count>0&&<p className="text-[10px] text-gray-400 mt-1">{_revUndated.count} issued invoice{_revUndated.count!==1?'s':''} with no issue date ({'R '+sgrRands(_revUndated.cents).toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2})}) not placed in any month</p>}
           </div>
         )}
         <div className={`${isAdmin?'lg:col-span-2':''} bg-white rounded-2xl border border-gray-200 p-4`}>
-          <h3 className="text-sm font-bold mb-3" style={{color:'#06065c'}}>Jobs by Status</h3>
+          <h3 className="text-sm font-bold mb-3" style={{color:'#06065c'}}>Jobs by Status{_isPastMonth&&<span className="text-[10px] font-normal text-gray-400"> · today</span>}</h3>
           <div className="h-52"><StatusDonut jobs={visibleJobs}/></div>
         </div>
       </div>
@@ -21776,7 +21815,7 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
               <p className="text-xs font-bold text-gray-500 uppercase tracking-wide">📋 Quotes Made</p>
               <p className="text-xs text-gray-400 mb-1">{_curMonthLabel}</p>
               <p className="text-xl font-black text-gray-900">{fmt(quotesMadeTotal)}</p>
-              <p className="text-xs text-gray-400 mt-0.5">{allQuotes.length} quote{allQuotes.length!==1?'s':''} this month</p>
+              <p className="text-xs text-gray-400 mt-0.5">{allQuotes.length} quote{allQuotes.length!==1?'s':''} {_isPastMonth?'in '+_curMonthLabel:'this month'}</p>
             </div>
             <div className="bg-white rounded-2xl border border-gray-200 p-4" style={{borderTop:'3px solid #10b981'}}>
               <div className="w-3 h-3 rounded-full mb-2" style={{background:'#10b981'}}/>

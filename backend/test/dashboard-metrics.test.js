@@ -447,6 +447,18 @@ section('9. Source shape — the shipped Dashboard reads only the shared models'
   ok(!/sgrSalesmanOfMonth\(visibleJobs/.test(DASH_CODE), 'Salesman card no longer ranks jobs created');
   ok(/sgrSalesmanQuoteClose\(visibleQuotes, _fin\.rows, _curMonthKey, _sp\.winner\.key\)/.test(DASH), 'Percentage Closed = quotes closed & invoiced ÷ quotes made');
   ok(/Percentage Closed/.test(DASH) && !/Percentage Covered</.test(DASH), 'block relabelled Percentage Closed');
+  // 2026-11-29 — historical month view from the Percentage Converted strip
+  ok(/const \[_selMonthKey, _setSelMonthKey\] = useState\(null\);/.test(DASH), 'selected month is view-only React state (never saved)');
+  ok(/const _curMonthKey = \(_selMonthKey && _selMonthKey < _nowMonthKey\) \? _selMonthKey : _nowMonthKey;/.test(DASH), 'monthly figures follow the selected month; future months fall back to now');
+  ok(/<MonthlyConversionStrip data=\{monthlyConversion\} onSelect=\{/.test(DASH), 'strip pills select the month');
+  ok(/const ymOf = d => ymOfKey\(sgrJhbMonthKey\(d\)\);/.test(DASH), 'strip buckets quotes by Johannesburg month, like the cards');
+  // whole component source (extractFunction stops at a destructured parameter list)
+  const compSrc = name => { const a = SRC.indexOf('\nfunction ' + name + '('); return SRC.slice(a, SRC.indexOf('\nfunction ', a + 10)); };
+  const chartFull = compSrc('RevenueChart');
+  ok(/endMonthKey=\{_isPastMonth\?_curMonthKey:null\}/.test(DASH) && /const nowKey=endMonthKey\|\|sgrJhbNowMonthKey\(\);/.test(chartFull) && /\[revenueByMonthC, endMonthKey\]/.test(chartFull), 'revenue chart window ends at the selected month');
+  ok(/onClick=\{\(\)=>_setSelMonthKey\(null\)\}/.test(DASH), 'Back to the current month button');
+  const strip = compSrc('MonthlyConversionStrip');
+  ok(/const clickable = !!onSelect && !m\.isFuture;/.test(strip), 'future months are not clickable');
   ok(/sgrDashboardFinancials\(visibleJobs, visibleQuotes, visibleAccInvoices, visibleCreditNotes\)/.test(DASH), 'one financial model, company-scoped inputs');
   ok(/_revByMonthC\[_curMonthKey\]/.test(DASH) && /<RevenueChart revenueByMonthC=\{_revByMonthC\}/.test(DASH), 'card and chart read the same revenue result');
   ok(!/j\.stage\)\s*\|\|\s*j\.invoiceNum/.test(DASH + chart), 'no stage-only revenue rule left');
