@@ -81,6 +81,8 @@
     "update:inventory-descriptions:compiled": "node dist/scripts/update-inventory-descriptions.js",
     "recategorise:hennies": "ts-node --transpile-only src/scripts/recategorise-hennies-inventory.ts",
     "recategorise:hennies:compiled": "node dist/scripts/recategorise-hennies-inventory.js",
+    "zero:inventory-reorder": "ts-node --transpile-only src/scripts/zero-inventory-reorder-levels.ts",
+    "zero:inventory-reorder:compiled": "node dist/scripts/zero-inventory-reorder-levels.js",
     "test:invoice-cancel": "ts-node --transpile-only test/relational.invoice-cancel.stress.ts",
     "test:invoice-cancel:compiled": "node dist/test/relational.invoice-cancel.stress.js",
     "test:invoice-cancel-frontend": "node test/invoice-cancel-frontend.test.js",
