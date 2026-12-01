@@ -25358,8 +25358,8 @@ function sjVehicleMaterialFor(pkg, vs, materials){
     : list.find(m=>/wrap/.test(t(m)) && m.printed) || list.find(m=>m.printed && m.kind!=='sheet');
   return pick ? String(pick.id) : '';
 }
-function sjVehicleJob(vehicleId, pkg, vs, materials){
-  const pr = sjVehiclePreset(vehicleId, pkg, vs);
+function sjVehicleJob(vehicleId, pkg, vs, materials, lookup){
+  const pr = lookup ? sjVehicleFromDims(lookup, pkg) : sjVehiclePreset(vehicleId, pkg, vs);
   const matId = sjVehicleMaterialFor(pkg, vs, materials);
   const m = (materials||[]).find(x=>String(x.id)===matId);
   const lam = !!(m && m.laminate && m.kind!=='sheet');
@@ -25370,23 +25370,115 @@ function sjVehicleJob(vehicleId, pkg, vs, materials){
   };
 }
 // "From" price list: every vehicle × package with the current rates, rounded UP to R50.
-function sjVehiclePriceMatrix(materials, rates, vs){
+function sjVehiclePriceMatrix(materials, rates, vs, opts){
   const list = Array.isArray(materials) ? materials : [];
   const byId = id => list.find(m=>String(m.id)===String(id)) || null;
   const missing = {};
-  const rows = SJ_VEHICLES.map(v=>{
+  // Presets, then (optionally) the user's saved vehicles from the lookup.
+  const saved = (opts && opts.includeSaved) ? sjVehicleLibrary(vs).filter(v=>v.saved && !sjCheckDims(v)).map(v=>({ id:'lib:'+v.key, label: sjVehicleLabel(v), lookup:v })) : [];
+  const rows = [...SJ_VEHICLES, ...saved].map(v=>{
     const cells = {};
     SJ_VEHICLE_PACKAGES.forEach(p=>{
-      const vj = sjVehicleJob(v.id, p.id, vs, list);
+      const vj = sjVehicleJob(v.id, p.id, vs, list, v.lookup||null);
       if(!vj.materialId){ missing[p.id]=true; cells[p.id] = { error:'Choose a material' }; return; }
       const res = sjComputeJob(vj.lines, byId, rates, { ...sjBlankJobBase(), ...vj.job, markupPct:'' });
       if(res.errors){ cells[p.id] = { error: (res.rows.find(x=>x.r.error)||{r:{}}).r.error || 'Check sizes' }; return; }
       cells[p.id] = { exVat: res.quoteEx, incVat: res.quoteInc, rounded: sjRoundUp50(res.quoteEx), roundedInc: sjRoundUp50(res.quoteInc), cost: res.cost, netM2: res.netM2, usedM2: res.usedM2, isOverride: vj.preset.isOverride, minApplied: res.minApplied };
     });
-    return { vehicle:v, cells };
+    return { vehicle:v, cells, saved: !!v.lookup };
   });
   return { rows, missing };
 }
+// ── Vehicle lookup (2026-12-01): panel sizes from a vehicle's OVERALL size ──
+// CarExpert (and every spec site) publishes only overall length, width and
+// height — never panel sizes — and has no API (its data is licensed), so the
+// dashboard does not fetch it. The user opens the vehicle's CarExpert page with
+// one click, types the three figures, and every panel is worked out here from
+// body-shape ratios (tested against a measured Mazda CX-3). Looked-up vehicles
+// are remembered in calcSettings → sj-vehicles.library (keyed object, so the
+// three-way merge combines two people's additions).
+const SJ_BODY_TYPES = {
+  hatch: { label:'Hatchback / sedan / SUV', base:'car',
+    panels:[['Bonnet',d=>d.W*0.82,d=>d.L*0.28,1,'fc'],['Roof (incl. roof spoiler)',d=>d.L*0.40,d=>d.W*0.72,1,'fc'],['Tailgate / boot',d=>d.W*0.74,d=>d.H*0.62,1,'hfc'],
+            ['Front bumper',d=>d.W*1.08,d=>d.H*0.39,1,'fc'],['Rear bumper',d=>d.W*1.08,d=>d.H*0.33,1,'hfc'],['Front fenders',d=>d.L*0.22,d=>d.H*0.45,2,'fc'],
+            ['Front doors',d=>d.L*0.27,d=>d.H*0.58,2,'fc'],['Rear doors',d=>d.L*0.23,d=>d.H*0.58,2,'hfc'],['Rear quarter panels (incl. C-pillar)',d=>d.L*0.23,d=>d.H*0.45,2,'hfc'],
+            ['Mirror caps',()=>350,()=>250,2,'fc']],
+    letters:[['Front doors — name & phone',d=>d.L*0.24,d=>d.H*0.18,2],['Tailgate — website / phone',d=>d.W*0.55,d=>d.H*0.14,1]] },
+  dcab: { label:'Double-cab bakkie', base:'bakkie',
+    panels:[['Bonnet',d=>d.W*0.85,d=>d.L*0.25,1,'fc'],['Cab roof',d=>d.L*0.30,d=>d.W*0.75,1,'fc'],['Tailgate',d=>d.W*0.84,d=>d.H*0.30,1,'hfc'],
+            ['Front bumper',d=>d.W*1.08,d=>d.H*0.33,1,'fc'],['Rear bumper',d=>d.W*1.05,d=>d.H*0.20,1,'hfc'],['Front fenders',d=>d.L*0.18,d=>d.H*0.40,2,'fc'],
+            ['Front doors',d=>d.L*0.22,d=>d.H*0.50,2,'fc'],['Rear doors',d=>d.L*0.17,d=>d.H*0.50,2,'fc'],['Load bin sides',d=>d.L*0.31,d=>d.H*0.36,2,'hfc'],
+            ['Mirror caps',()=>350,()=>250,2,'fc']],
+    letters:[['Front doors — name & phone',d=>d.L*0.20,d=>d.H*0.20,2],['Tailgate — website / phone',d=>d.W*0.70,d=>d.H*0.15,1]] },
+  scab: { label:'Single-cab bakkie', base:'bakkie',
+    panels:[['Bonnet',d=>d.W*0.85,d=>d.L*0.25,1,'fc'],['Cab roof',d=>d.L*0.20,d=>d.W*0.75,1,'fc'],['Cab back panel',d=>d.W*0.80,d=>d.H*0.30,1,'fc'],
+            ['Tailgate',d=>d.W*0.84,d=>d.H*0.30,1,'hfc'],['Front bumper',d=>d.W*1.08,d=>d.H*0.33,1,'fc'],['Rear bumper',d=>d.W*1.05,d=>d.H*0.20,1,'hfc'],
+            ['Front fenders',d=>d.L*0.18,d=>d.H*0.40,2,'fc'],['Doors',d=>d.L*0.24,d=>d.H*0.50,2,'fc'],['Load bin sides',d=>d.L*0.42,d=>d.H*0.36,2,'hfc'],
+            ['Mirror caps',()=>350,()=>250,2,'fc']],
+    letters:[['Doors — name & phone',d=>d.L*0.20,d=>d.H*0.20,2],['Tailgate — website / phone',d=>d.W*0.70,d=>d.H*0.15,1]] },
+  van: { label:'Panel van / minibus', base:'van-medium',
+    panels:[['Bonnet',d=>d.W*0.80,d=>d.L*0.10,1,'fc'],['Roof',d=>d.L*0.78,d=>d.W*0.90,1,'fc'],['Rear doors',d=>d.W*0.88,d=>d.H*0.75,1,'hfc'],
+            ['Front — nose & grille',d=>d.W*0.85,d=>d.H*0.25,1,'fc'],['Front bumper',d=>d.W*1.05,d=>d.H*0.18,1,'fc'],['Rear bumper',d=>d.W*1.05,d=>d.H*0.15,1,'hfc'],
+            ['Cab doors',d=>d.L*0.18,d=>d.H*0.60,2,'fc'],['Side — load area',d=>d.L*0.60,d=>d.H*0.78,2,'hfc'],['Front corners / fenders',d=>d.L*0.12,d=>d.H*0.40,2,'fc'],
+            ['Mirror caps',()=>350,()=>250,2,'fc']],
+    letters:[['Sides — name, services & phone',d=>d.L*0.45,d=>d.H*0.25,2],['Rear doors — phone / website',d=>d.W*0.65,d=>d.H*0.20,1]] },
+};
+// Starter list — overall sizes from manufacturer / CarExpert spec pages (mm, width without mirrors).
+const SJ_STARTER_VEHICLES = [
+  { make:'Mazda',      model:'CX-3',                    year:'2025', body:'hatch', L:4275, W:1765, H:1535 },
+  { make:'Toyota',     model:'Corolla Cross',           year:'2025', body:'hatch', L:4460, W:1825, H:1620 },
+  { make:'Volkswagen', model:'Polo Vivo hatch',         year:'2026', body:'hatch', L:3972, W:1682, H:1462 },
+  { make:'Toyota',     model:'Hilux double cab',        year:'2024', body:'dcab',  L:5325, W:1855, H:1815 },
+  { make:'Toyota',     model:'Hilux single cab',        year:'2024', body:'scab',  L:5325, W:1800, H:1795 },
+  { make:'Ford',       model:'Ranger double cab',       year:'2024', body:'dcab',  L:5370, W:1918, H:1884 },
+  { make:'Isuzu',      model:'D-Max double cab',        year:'2025', body:'dcab',  L:5265, W:1870, H:1790 },
+  { make:'Toyota',     model:'HiAce LWB panel van',     year:'2024', body:'van',   L:5265, W:1950, H:1990 },
+].map(v=>({ ...v, key: sjVehicleKey(v.make, v.model, v.year), starter:true }));
+function sjSlug(s){ return String(s||'').trim().toLowerCase().replace(/&/g,' and ').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,''); }
+function sjVehicleKey(make, model, year){ return [sjSlug(make), sjSlug(model), sjSlug(year)].filter(Boolean).join('_'); }
+function sjVehicleLabel(v){ return [v.make, v.model, v.year].map(x=>String(x||'').trim()).filter(Boolean).join(' '); }
+// CarExpert page for the vehicle's dimensions (opens in a new tab — nothing is fetched).
+function sjCarExpertUrl(make, model, year){
+  const base = 'https://www.carexpert.com.au/' + sjSlug(make) + '/' + sjSlug(model.replace(/\b(double|single|extra|dual|super)\s*cab\b|\bpanel van\b|\bhatch(back)?\b|\bsedan\b|\blwb\b|\bswb\b/gi,''));
+  return /^\d{4}$/.test(String(year||'').trim()) ? base + '/' + String(year).trim() + '/dimensions' : base + '/exterior-and-dimensions';
+}
+// Saved vehicles (calcSettings) first, then the starter list; a saved entry with the same key wins.
+function sjVehicleLibrary(vs){
+  const saved = vs && vs.library && typeof vs.library==='object' ? Object.values(vs.library).filter(v=>v && v.key && !v.removed) : [];
+  const keys = new Set(saved.map(v=>v.key));
+  return [...saved.map(v=>({ ...v, saved:true })).sort((a,b)=>sjVehicleLabel(a).localeCompare(sjVehicleLabel(b))), ...SJ_STARTER_VEHICLES.filter(v=>!keys.has(v.key))];
+}
+// Overall size check: catches metres typed instead of mm.
+function sjCheckDims(d){
+  const L=sjNum(d&&d.L), W=sjNum(d&&d.W), H=sjNum(d&&d.H);
+  if(!(L>0&&W>0&&H>0)) return 'Enter length, width and height in mm';
+  if(L<100||W<100||H<100) return 'These look like metres — enter millimetres (e.g. 4275, not 4.275)';
+  if(L<2500||L>14000) return 'Length should be between 2 500 and 14 000 mm';
+  if(W<1300||W>2600) return 'Width (without mirrors) should be between 1 300 and 2 600 mm';
+  if(H<1100||H>4200) return 'Height should be between 1 100 and 4 200 mm';
+  return '';
+}
+// Panel lines + hours for one package of a looked-up vehicle (same shape as sjVehiclePreset).
+function sjVehicleFromDims(lk, pkg){
+  const p = SJ_VEHICLE_PACKAGES.find(x=>x.id===pkg) || SJ_VEHICLE_PACKAGES[0];
+  const bt = SJ_BODY_TYPES[lk && lk.body] || SJ_BODY_TYPES.hatch;
+  const label = sjVehicleLabel(lk || {}) || bt.label;
+  const ov = lk && lk.overrides && lk.overrides[p.id];
+  const vehicle = { id:'lookup', label };
+  if(ov && Array.isArray(ov.lines) && ov.lines.length) return { vehicle, pkg:p, lines: ov.lines.map(l=>({ ...l })), hours:{ ...ov.hours }, trimMm: ov.trimMm!==undefined ? ov.trimMm : p.trimMm, isOverride:true, fromDims:true };
+  const d = { L:sjNum(lk&&lk.L), W:sjNum(lk&&lk.W), H:sjNum(lk&&lk.H) };
+  const r10 = n => Math.max(10, Math.round(n/10)*10);
+  const flag = { half:'h', full:'f', colour:'c' }[p.id];
+  const src = p.id==='lettering' ? bt.letters : bt.panels.filter(x=>x[4].indexOf(flag)!==-1);
+  const lines = src.map(([n,fw,fh,q])=>({ desc:n, w:String(r10(fw(d))), h:String(r10(fh(d))), qty:String(q) }));
+  // Hours: the matching preset's hours, production and fitting scaled by the area to cover.
+  const base = sjVehiclePreset(bt.base, p.id, null);
+  const area = ls => ls.reduce((s,l)=>s + sjNum(l.w)*sjNum(l.h)*Math.max(1,Math.round(sjNum(l.qty)))/1e6, 0);
+  const k = area(base.lines) > 0 ? area(lines) / area(base.lines) : 1;
+  const half = (n, keepZero) => { const v = Math.round(n*k*2)/2; return n>0 ? Math.max(0.5, v) : (keepZero?0:v); };
+  return { vehicle, pkg:p, lines, hours:{ design: base.hours.design, production: half(base.hours.production, true), install: half(base.hours.install, true) }, trimMm:p.trimMm, isOverride:false, fromDims:true };
+}
+
 function sjBlankJobBase(){ return { hrsDesign:'', hrsProduction:'', hrsInstall:'', towerDays:'', cherryDays:'', kmOneWay:'', extrasR:'', boughtInR:'', callOut:true, markupPct:'', trimMm:'' }; }
 
 // ── Concurrent edits to the price book / rates ─────────────────────────────
@@ -25949,7 +26041,8 @@ function SjCompareModal({ line, current, materials, rates, trimMm, onUse, onClos
 function SjVehiclePriceList({ materials, rates, calcSettings, setCalcSettings, onClose }){
   const vs = sjVehicleSettingsFrom(calcSettings);
   const [inclVat, setInclVat] = useState(false);
-  const mx = sjVehiclePriceMatrix(materials, rates, vs);
+  const [inclSaved, setInclSaved] = useState(true);
+  const mx = sjVehiclePriceMatrix(materials, rates, vs, { includeSaved: inclSaved });
   const setPkgMat = (pkg, id) => setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); return sjUpsertSetting(prev, { ...cur, pkgMaterials:{ ...(cur.pkgMaterials||{}), [pkg]: id }, updatedAt:new Date().toISOString() }); });
   const cellVal = c => c.error ? null : (inclVat ? c.roundedInc : c.rounded);
   function printList(){
@@ -25988,7 +26081,7 @@ function SjVehiclePriceList({ materials, rates, calcSettings, setCalcSettings, o
             <thead><tr className="bg-gray-900 text-white text-xs"><th className="text-left px-3 py-2 rounded-tl-lg">Vehicle</th>{SJ_VEHICLE_PACKAGES.map(p=><th key={p.id} className="text-right px-3 py-2">{p.short}</th>)}</tr></thead>
             <tbody>{mx.rows.map(r=>(
               <tr key={r.vehicle.id} className="border-b">
-                <td className="px-3 py-2 font-bold text-gray-800">{r.vehicle.label}</td>
+                <td className="px-3 py-2 font-bold text-gray-800">{r.saved && <span title="From My vehicles">🔎 </span>}{r.vehicle.label}</td>
                 {SJ_VEHICLE_PACKAGES.map(p=>{ const c=r.cells[p.id]; const v=cellVal(c); return (
                   <td key={p.id} className="px-3 py-2 text-right tabular-nums" title={c.error?c.error:('Cost '+sjFmtR(c.cost)+' · exact '+sjFmtR(inclVat?c.incVat:c.exVat)+' · '+sjFmtN(c.netM2)+' m² net / '+sjFmtN(c.usedM2)+' m² used'+(c.minApplied?' · minimum order':''))}>
                     {v===null ? <span className="text-red-500 text-xs">{c.error}</span> : <span className="font-semibold">{sjFmtR0(v)}{c.isOverride&&<span className="text-blue-600" title="Uses your saved default for this vehicle"> •</span>}</span>}
@@ -25998,12 +26091,117 @@ function SjVehiclePriceList({ materials, rates, calcSettings, setCalcSettings, o
           <p className="text-[11px] text-gray-400 mt-3">Built from the vehicle presets (or your saved default — marked •) with design, production and fitting hours, {SJ_VEHICLE_PACKAGES[1].trimMm} mm bleed on wraps, your materials and My rates. Hover a price for the exact figure.</p>
         </div>
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t bg-gray-50">
-          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer"><input type="checkbox" checked={inclVat} onChange={e=>setInclVat(e.target.checked)} className="w-4 h-4 accent-orange-500"/> Show prices incl. VAT</label>
+          <div className="flex flex-wrap gap-4">
+            <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer"><input type="checkbox" checked={inclVat} onChange={e=>setInclVat(e.target.checked)} className="w-4 h-4 accent-orange-500"/> Show prices incl. VAT</label>
+            <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer"><input type="checkbox" checked={inclSaved} onChange={e=>setInclSaved(e.target.checked)} className="w-4 h-4 accent-orange-500"/> Include My vehicles ({sjVehicleLibrary(vs).filter(v=>v.saved).length})</label>
+          </div>
           <div className="flex gap-2">
             <button onClick={onClose} className="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-100">Close</button>
             <button onClick={printList} className="px-6 py-2 rounded-lg bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600">🖨 Print price list</button>
           </div>
         </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Vehicle lookup (CarExpert) — make + model → panel sizes ───────────── */
+function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClose }){
+  const [f, setF] = useState(()=>({ make:'', model:'', year:'', body:'hatch', L:'', W:'', H:'', ...(initial||{}) }));
+  const [p, setP] = useState(pkg || 'full');
+  const [remember, setRemember] = useState(true);
+  const set = (k,v) => setF(prev=>({ ...prev, [k]:v }));
+  const lib = sjVehicleLibrary(vs);
+  const q = (f.make+' '+f.model).trim().toLowerCase();
+  const words = q.split(/\s+/).filter(Boolean);
+  const matches = words.length ? lib.filter(v=>{ const t=sjVehicleLabel(v).toLowerCase(); return words.every(w=>t.includes(w)); }) : lib;
+  const pick = v => setF({ make:v.make, model:v.model, year:v.year||'', body:v.body, L:String(v.L), W:String(v.W), H:String(v.H), overrides:v.overrides });
+  const err = sjCheckDims(f);
+  const canLink = f.make.trim() && f.model.trim();
+  const preview = !err ? sjVehicleFromDims({ ...f, L:sjNum(f.L), W:sjNum(f.W), H:sjNum(f.H) }, p) : null;
+  const net = preview ? preview.lines.reduce((s,l)=>s+sjNum(l.w)*sjNum(l.h)*Math.max(1,Math.round(sjNum(l.qty)))/1e6,0) : 0;
+  function removeSaved(v){
+    if(!window.confirm('Remove '+sjVehicleLabel(v)+' from My vehicles?')) return;
+    setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; libr[v.key] = { ...libr[v.key], removed:true, updatedAt:new Date().toISOString() }; return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
+  }
+  function fill(){
+    if(err) return;
+    if(!f.make.trim() || !f.model.trim()) return alert('Enter the make and model.');
+    const key = sjVehicleKey(f.make, f.model, f.year);
+    const existing = vs && vs.library && vs.library[key];
+    const lk = { key, make:f.make.trim(), model:f.model.trim(), year:String(f.year||'').trim(), body:f.body, L:sjNum(f.L), W:sjNum(f.W), H:sjNum(f.H), overrides: (existing && !existing.removed && existing.overrides) || f.overrides || undefined };
+    if(remember){
+      setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; const old = libr[key] && !libr[key].removed ? libr[key] : {};
+        libr[key] = { ...old, key, make:lk.make, model:lk.model, year:lk.year, body:lk.body, L:lk.L, W:lk.W, H:lk.H, removed:false, updatedAt:new Date().toISOString() };
+        return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
+    }
+    onFill(lk, p);
+  }
+  const iCls = 'w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400';
+  const lCls = 'block text-xs font-semibold text-gray-600 mb-1';
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b">
+          <div><h2 className="text-lg font-bold text-gray-800">🔎 Vehicle lookup</h2>
+            <p className="text-xs text-gray-500">Make + model → overall size → every panel worked out for you. Pick a saved vehicle, or look it up on CarExpert and type its length, width and height.</p></div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
+        </div>
+        <div className="overflow-y-auto flex-1 p-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
+          <div className="space-y-4">
+            <div className="grid grid-cols-[1fr_1fr_90px] gap-2">
+              <div><label className={lCls}>Make</label><input className={iCls} value={f.make} onChange={e=>set('make',e.target.value)} placeholder="e.g. Mazda"/></div>
+              <div><label className={lCls}>Model</label><input className={iCls} value={f.model} onChange={e=>set('model',e.target.value)} placeholder="e.g. CX-3"/></div>
+              <div><label className={lCls}>Year</label><input className={iCls} value={f.year} onChange={e=>set('year',e.target.value)} placeholder="2025"/></div>
+            </div>
+            <div className="border border-gray-200 rounded-xl overflow-hidden">
+              <p className="bg-gray-50 px-3 py-1.5 text-[11px] font-black text-gray-500 uppercase tracking-wide border-b">My vehicles & starter list {words.length?'· matching':''}</p>
+              <div className="max-h-44 overflow-y-auto divide-y">
+                {matches.length===0 && <p className="px-3 py-3 text-xs text-gray-400">Not in the list yet — look it up on CarExpert below; it is remembered once you fill it in.</p>}
+                {matches.map(v=>(
+                  <div key={v.key} className="flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-blue-50">
+                    <button onClick={()=>pick(v)} className="text-left text-xs flex-1 min-w-0"><span className="font-bold text-gray-800">{sjVehicleLabel(v)}</span> <span className="text-gray-400">· {(SJ_BODY_TYPES[v.body]||{}).label} · {v.L} × {v.W} × {v.H} mm</span>{v.saved && <span className="ml-1 text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded px-1">saved</span>}{v.overrides && Object.keys(v.overrides).length>0 && <span className="ml-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1">measured sizes</span>}</button>
+                    {v.saved && <button onClick={()=>removeSaved(v)} className="text-gray-300 hover:text-red-500 text-xs" title="Remove from My vehicles">✕</button>}
+                  </div>))}
+              </div>
+            </div>
+            <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-900 space-y-2">
+              <p><strong>Not listed?</strong> Open the vehicle on CarExpert, find <em>Overall Length, Overall Width</em> (without mirrors) and <em>Overall Height</em>, and type them on the right.</p>
+              <div className="flex flex-wrap gap-2">
+                <a href={canLink ? sjCarExpertUrl(f.make, f.model, f.year) : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>{ if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); } }} className={'rounded-lg px-3 py-1.5 font-bold text-white '+(canLink?'bg-blue-700 hover:bg-blue-800':'bg-blue-300 cursor-not-allowed')}>Open on CarExpert ↗</a>
+                <a href={canLink ? 'https://www.google.com/search?q='+encodeURIComponent(sjVehicleLabel(f)+' dimensions length width height mm') : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>{ if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); } }} className="rounded-lg px-3 py-1.5 font-bold bg-white border border-blue-300 text-blue-800">Search the web ↗</a>
+              </div>
+              <p className="text-[11px] text-blue-700">CarExpert is an Australian site — a South-Africa-only model may not be there; the web search finds the local spec sheet.</p>
+            </div>
+          </div>
+          <div className="space-y-4">
+            <div><label className={lCls}>Body type</label>
+              <select className={iCls} value={f.body} onChange={e=>set('body',e.target.value)}>{Object.keys(SJ_BODY_TYPES).map(k=><option key={k} value={k}>{SJ_BODY_TYPES[k].label}</option>)}</select></div>
+            <div className="grid grid-cols-3 gap-2">
+              {[['L','Overall length'],['W','Overall width'],['H','Overall height']].map(([k,l])=>(
+                <div key={k}><label className={lCls}>{l} (mm)</label><input type="number" min="0" className={iCls+' text-right'} value={f[k]} onChange={e=>set(k,e.target.value)} placeholder={k==='L'?'4275':k==='W'?'1765':'1535'}/></div>))}
+            </div>
+            {err && (f.L||f.W||f.H) && <p className="text-xs text-red-600 font-semibold">⚠ {err}</p>}
+            <div><label className={lCls}>Package</label>
+              <div className="flex flex-wrap gap-1">{SJ_VEHICLE_PACKAGES.map(x=>(<button key={x.id} onClick={()=>setP(x.id)} className={'px-3 py-1.5 rounded-lg text-xs font-bold border '+(p===x.id?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200')}>{x.short}</button>))}</div></div>
+            {preview && (
+              <div className="border border-gray-200 rounded-xl overflow-hidden">
+                <p className="bg-gray-50 px-3 py-1.5 text-[11px] font-black text-gray-500 uppercase tracking-wide border-b">Panels that will be filled in{preview.isOverride?' · your measured sizes':''}</p>
+                <table className="w-full text-xs"><tbody>
+                  {preview.lines.map((l,i)=>(<tr key={i} className="border-t first:border-t-0"><td className="px-3 py-1 text-gray-700">{l.desc}</td><td className="px-2 py-1 text-right tabular-nums">{l.w} × {l.h}</td><td className="px-2 py-1 text-right text-gray-400">× {l.qty}</td></tr>))}
+                </tbody></table>
+                <p className="px-3 py-1.5 border-t bg-gray-50 text-[11px] text-gray-500">{sjFmtN(net)} m² visible · bleed {preview.trimMm} mm per side added in the calculator · hours {preview.hours.design} / {preview.hours.production} / {preview.hours.install} (design / production / fitting)</p>
+              </div>)}
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t bg-gray-50">
+          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer"><input type="checkbox" checked={remember} onChange={e=>setRemember(e.target.checked)} className="w-4 h-4 accent-orange-500"/> Remember this vehicle in My vehicles</label>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-100">Cancel</button>
+            <button onClick={fill} disabled={!!err || !canLink} className="px-6 py-2 rounded-lg bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 disabled:opacity-40">Fill in the calculator</button>
+          </div>
+        </div>
+        <p className="px-6 pb-3 bg-gray-50 text-[11px] text-gray-400">Panel sizes are worked out from the overall size and body shape — a good starting point for a quote. Measure the vehicle before you order material, then use “Save measured sizes” in the calculator so this vehicle uses them next time.</p>
       </div>
     </div>
   );
@@ -26030,6 +26228,7 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
   const [showSaved, setShowSaved] = useState(false);
   const [compareLine, setCompareLine] = useState(null);
   const [showPriceList, setShowPriceList] = useState(false);
+  const [showLookup, setShowLookup] = useState(false);
   const [msg, setMsg] = useState('');
 
   useEffect(()=>{
@@ -26064,15 +26263,21 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
 
   // ── Vehicle helpers ──
   const vehMatId = kind==='vehicle' ? sjVehicleMaterialFor(veh.pkg, vs, materials) : '';
-  const vehPreset = kind==='vehicle' ? sjVehiclePreset(veh.vehicleId, veh.pkg, vs) : null;
-  function loadVehicle(vehicleId, pkg, ask){
+  // A looked-up vehicle (🔎) replaces the preset until another preset is chosen.
+  const vehLookup = kind==='vehicle' && veh.lookup ? ((vs.library && vs.library[veh.lookup.key] && !vs.library[veh.lookup.key].removed) ? { ...veh.lookup, overrides: vs.library[veh.lookup.key].overrides } : veh.lookup) : null;
+  const vehPreset = kind==='vehicle' ? (vehLookup ? sjVehicleFromDims(vehLookup, veh.pkg) : sjVehiclePreset(veh.vehicleId, veh.pkg, vs)) : null;
+  function loadVehicle(vehicleId, pkg, ask, lookup){
     const hasWork = lines.some(l=>sjNum(l.w)>0||sjNum(l.h)>0||String(l.desc||'').trim());
-    if(ask && hasWork && !window.confirm('Replace the current panels and hours with the '+((SJ_VEHICLES.find(v=>v.id===vehicleId)||{}).label||'')+' — '+((SJ_VEHICLE_PACKAGES.find(p=>p.id===pkg)||{}).short||'')+' preset?')) return;
-    const vj = sjVehicleJob(vehicleId, pkg, vs, materials);
-    setVeh({ vehicleId, pkg });
+    const vLabel = lookup ? sjVehicleLabel(lookup) : ((SJ_VEHICLES.find(v=>v.id===vehicleId)||{}).label||'');
+    const pLabel = (SJ_VEHICLE_PACKAGES.find(p=>p.id===pkg)||{}).short||'';
+    if(ask && hasWork && !window.confirm('Replace the current panels and hours with '+vLabel+' — '+pLabel+'?')) return;
+    const vj = sjVehicleJob(vehicleId, pkg, vs, materials, lookup||null);
+    setVeh({ vehicleId, pkg, lookup: lookup||null });
     setLines(vj.lines.length ? vj.lines : [sjBlankLine()]);
     setJob(p=>({ ...p, ...vj.job }));
-    if(!jobName.trim()) setJobName(((SJ_VEHICLES.find(v=>v.id===vehicleId)||{}).label||'')+' — '+((SJ_VEHICLE_PACKAGES.find(p=>p.id===pkg)||{}).short||''));
+    // Only replace a name the calculator made itself ("<vehicle> — <package>"), never one the user typed.
+    const autoName = !jobName.trim() || SJ_VEHICLE_PACKAGES.some(x=>jobName.endsWith(' — '+x.short));
+    if(autoName) setJobName(vLabel+' — '+pLabel);
   }
   function setVehPkgMaterial(id){
     const old = vehMatId;
@@ -26081,14 +26286,29 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
     setLines(prev=>prev.map(l=>(!l.materialId || String(l.materialId)===String(old)) ? { ...l, materialId:id, lam: !!(m && m.laminate && m.kind!=='sheet') } : l));
   }
   function saveVehicleDefault(){
-    const v = SJ_VEHICLES.find(x=>x.id===veh.vehicleId), p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg);
+    const v = vehLookup ? { id:'lookup', label: sjVehicleLabel(vehLookup) } : SJ_VEHICLES.find(x=>x.id===veh.vehicleId), p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg);
     const ls = lines.filter(l=>sjNum(l.w)>0&&sjNum(l.h)>0).map(l=>({ desc:l.desc, w:String(l.w), h:String(l.h), qty:String(l.qty||1), lam:!!l.lam, ...(l.materialId && String(l.materialId)!==String(vehMatId) ? { materialId:String(l.materialId) } : {}) }));
     if(!ls.length) return alert('Add at least one panel with a width and height first.');
+    if(vehLookup){
+      if(!window.confirm('Save these '+ls.length+' panels, the hours and the bleed as the measured sizes for '+v.label+' — '+p.short+'?\n\nNext time you pick '+v.label+' they are used instead of the worked-out sizes.')) return;
+      const lk = vehLookup;
+      setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; const old = libr[lk.key] && !libr[lk.key].removed ? libr[lk.key] : { key:lk.key, make:lk.make, model:lk.model, year:lk.year, body:lk.body, L:lk.L, W:lk.W, H:lk.H };
+        libr[lk.key] = { ...old, removed:false, overrides: { ...(old.overrides||{}), [p.id]: { lines: ls, hours:{ design:sjNum(job.hrsDesign), production:sjNum(job.hrsProduction), install:sjNum(job.hrsInstall) }, trimMm: sjNum(job.trimMm) } }, updatedAt:new Date().toISOString() };
+        return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
+      flash('Measured sizes saved for '+v.label+' — '+p.short);
+      return;
+    }
     if(!window.confirm('Save these '+ls.length+' panels, the hours and the bleed as the default for '+v.label+' — '+p.short+'?\n\nThe “from” price list will use them.')) return;
     setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const ov = { ...(cur.overrides||{}) }; ov[v.id] = { ...(ov[v.id]||{}), [p.id]: { lines: ls, hours:{ design:sjNum(job.hrsDesign), production:sjNum(job.hrsProduction), install:sjNum(job.hrsInstall) }, trimMm: sjNum(job.trimMm) } }; return sjUpsertSetting(prev, { ...cur, overrides: ov, updatedAt:new Date().toISOString() }); });
     flash('Saved as the default for '+v.label+' — '+p.short);
   }
   function resetVehicleDefault(){
+    if(vehLookup){
+      const p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg), lk = vehLookup;
+      if(!window.confirm('Go back to the worked-out sizes for '+sjVehicleLabel(lk)+' — '+p.short+'? Your measured sizes for it are removed.')) return;
+      setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; if(libr[lk.key]){ const o = { ...(libr[lk.key].overrides||{}) }; delete o[p.id]; libr[lk.key] = { ...libr[lk.key], overrides:o, updatedAt:new Date().toISOString() }; } return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
+      return;
+    }
     const v = SJ_VEHICLES.find(x=>x.id===veh.vehicleId), p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg);
     if(!window.confirm('Go back to the built-in preset for '+v.label+' — '+p.short+'? Your saved default for it is removed.')) return;
     setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const ov = { ...(cur.overrides||{}) }; const inner = { ...(ov[v.id]||{}) }; delete inner[p.id]; ov[v.id] = inner; return sjUpsertSetting(prev, { ...cur, overrides: ov, updatedAt:new Date().toISOString() }); });
@@ -26208,12 +26428,14 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
               <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-3">
                 <div className="flex flex-wrap items-end gap-3">
                   <label className="text-xs"><span className="block font-semibold text-gray-500 mb-1">Vehicle</span>
-                    <select value={veh.vehicleId} onChange={e=>loadVehicle(e.target.value, veh.pkg, true)} className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white">
+                    <select value={vehLookup ? '__lookup' : veh.vehicleId} onChange={e=>{ if(e.target.value!=='__lookup') loadVehicle(e.target.value, veh.pkg, true, null); }} className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white max-w-[260px]">
+                      {vehLookup && <option value="__lookup">🔎 {sjVehicleLabel(vehLookup)}</option>}
                       {SJ_VEHICLES.map(v=><option key={v.id} value={v.id}>{v.label}</option>)}
                     </select></label>
+                  <button onClick={()=>setShowLookup(true)} className="self-end rounded-lg px-3 py-2 text-xs font-bold bg-blue-700 hover:bg-blue-800 text-white whitespace-nowrap" title="Type a make and model — panel sizes are worked out from its overall size (CarExpert)">🔎 Vehicle lookup (CarExpert)</button>
                   <div className="text-xs"><span className="block font-semibold text-gray-500 mb-1">Package</span>
                     <div className="flex flex-wrap gap-1">{SJ_VEHICLE_PACKAGES.map(p=>(
-                      <button key={p.id} onClick={()=>loadVehicle(veh.vehicleId, p.id, true)} className={'px-3 py-2 rounded-lg text-xs font-bold border '+(veh.pkg===p.id?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200 hover:border-brand-300')}>{p.short}</button>))}</div></div>
+                      <button key={p.id} onClick={()=>loadVehicle(veh.vehicleId, p.id, true, vehLookup)} className={'px-3 py-2 rounded-lg text-xs font-bold border '+(veh.pkg===p.id?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200 hover:border-brand-300')}>{p.short}</button>))}</div></div>
                   <label className="text-xs flex-1 min-w-[200px]"><span className="block font-semibold text-gray-500 mb-1">Material for {(SJ_VEHICLE_PACKAGES.find(p=>p.id===veh.pkg)||{}).short}</span>
                     <select value={vehMatId} onChange={e=>setVehPkgMaterial(e.target.value)} className={'w-full border rounded-lg px-3 py-2 text-sm bg-white '+(vehMatId?'border-gray-200':'border-red-300')}>
                       <option value="">— choose {(SJ_VEHICLE_PACKAGES.find(p=>p.id===veh.pkg)||{}).matHint} —</option>
@@ -26221,9 +26443,10 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
                     </select></label>
                 </div>
                 <div className="flex flex-wrap items-center gap-2 text-xs">
-                  <button onClick={()=>loadVehicle(veh.vehicleId, veh.pkg, true)} disabled={!materials.length} className="rounded-xl px-3 py-2 font-bold bg-gray-800 text-white disabled:opacity-40">↻ Load panels & hours</button>
-                  <button onClick={saveVehicleDefault} className="rounded-xl px-3 py-2 font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">💾 Save as default for this vehicle</button>
-                  {vehPreset && vehPreset.isOverride && <><span className="text-blue-700 font-semibold">Using your saved default</span><button onClick={resetVehicleDefault} className="underline text-gray-500">built-in preset</button></>}
+                  <button onClick={()=>loadVehicle(veh.vehicleId, veh.pkg, true, vehLookup)} disabled={!materials.length} className="rounded-xl px-3 py-2 font-bold bg-gray-800 text-white disabled:opacity-40">↻ Load panels & hours</button>
+                  <button onClick={saveVehicleDefault} className="rounded-xl px-3 py-2 font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">{vehLookup ? '💾 Save measured sizes for '+sjVehicleLabel(vehLookup) : '💾 Save as default for this vehicle'}</button>
+                  {vehPreset && vehPreset.isOverride && <><span className="text-blue-700 font-semibold">{vehLookup ? 'Using your measured sizes' : 'Using your saved default'}</span><button onClick={resetVehicleDefault} className="underline text-gray-500">{vehLookup ? 'worked-out sizes' : 'built-in preset'}</button></>}
+                  {vehLookup && !vehPreset.isOverride && <span className="text-gray-500">Sizes worked out from {vehLookup.L} × {vehLookup.W} × {vehLookup.H} mm ({(SJ_BODY_TYPES[vehLookup.body]||{}).label}) — measure the vehicle before ordering</span>}
                   <button onClick={()=>setShowPriceList(true)} className="ml-auto rounded-xl px-3 py-2 font-bold bg-brand-500 hover:bg-brand-600 text-white">📋 “From” price list</button>
                 </div>
               </div>
@@ -26436,6 +26659,8 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
       {compareLine && (()=>{ const live = lines.find(l=>l.id===compareLine.id) || compareLine; return (
         <SjCompareModal line={live} current={matById(live.materialId)} materials={materials} rates={rates} trimMm={job.trimMm}
           onUse={id=>{ updLine(live.id,'materialId',id); setCompareLine(null); }} onClose={()=>setCompareLine(null)}/>); })()}
+      {showLookup && <SjVehicleLookupModal vs={vs} setCalcSettings={setCalcSettings} pkg={veh.pkg} initial={vehLookup ? { make:vehLookup.make, model:vehLookup.model, year:vehLookup.year, body:vehLookup.body, L:String(vehLookup.L), W:String(vehLookup.W), H:String(vehLookup.H) } : null}
+        onFill={(lk, pkg)=>{ setShowLookup(false); loadVehicle(veh.vehicleId, pkg, true, lk); }} onClose={()=>setShowLookup(false)}/>}
       {showPriceList && <SjVehiclePriceList materials={materials} rates={rates} calcSettings={calcSettings} setCalcSettings={setCalcSettings} onClose={()=>setShowPriceList(false)}/>}
 
       {showSaved && (
