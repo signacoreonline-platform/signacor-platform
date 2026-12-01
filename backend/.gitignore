@@ -19,3 +19,8 @@ dist/
 
 # Local backups written by the historical-credit repair script (contain customer data)
 /historical-credit-repair-*.json
+
+# 2026-11-29/12-01: INV-00064 trace outputs and cancel-invoice-64 reports (customer data) - keep local, never commit
+/inv64-*.txt
+/cancel-invoice-64-*.txt
+/diagnose-reinvoice-guard-*.txt

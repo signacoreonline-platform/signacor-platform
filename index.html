@@ -5678,6 +5678,31 @@ function invoiceReplacementNumber(inv, accInvoices){
   if(!hits.length && quoteNum) hits = live.filter(i => norm(i.quoteNum)===quoteNum);
   return hits.length===1 ? String(hits[0].number||'') : '';
 }
+// 2026-12-01 — A JOB WHOSE INVOICE WAS CANCELLED AND REPLACED ELSEWHERE.
+// Cancelling an invoice releases its job ("not yet invoiced") so the job can be
+// re-invoiced — right when the job itself is re-billed (INV-00219 -> INV-00223
+// on SNS-00236). But when the replacement is RECORDED and the job still has no
+// invoice of its own, the work was billed on another document (INV-00064 on
+// SNS-00050 was replaced by INV-00065 on SNS-00090): offering "Create Invoice"
+// or listing the job as "ready to invoice" would invite billing it twice.
+// Returns that cancelled record (newest when several), else null. Same company
+// only; a cancellation still waiting for its replacement returns null, so the
+// normal cancel-then-re-invoice flow is unchanged. Display/guard only.
+function jobCancelledReplacedInvoice(job, accInvoices){
+  if(!job || job.invoiceNum || job.invoiceCreated) return null;
+  const norm = v => (v==null ? '' : String(v).trim().toUpperCase());
+  const jn = norm(job.num);
+  if(!jn) return null;
+  const mine = (accInvoices||[]).filter(i => i && i.status==='void' && i.cancelledByAdmin
+    && norm(i.originalJobNum)===jn && sameCompany(i, job));
+  // A replacement that is itself a cancelled record of this job does not count
+  // (A -> B on this job, then B cancelled with no replacement, re-opens it).
+  // Same rule as the server's findCancelledReplacementBlockTx.
+  const cancelledHere = new Set(mine.map(i => norm(i.number)));
+  const hits = mine.filter(i => norm(i.replacedBy) && norm(i.replacedBy)!==norm(i.number) && !cancelledHere.has(norm(i.replacedBy)));
+  if(!hits.length) return null;
+  return hits.slice().sort((a,b)=>String(a.cancelledAt||'').localeCompare(String(b.cancelledAt||''))).pop();
+}
 // The payments that belong to THE INVOICE ITSELF (not its job's or quote's,
 // which the relational read merges into the same array for display).
 function invoiceOwnMoneyPayments(inv, relational){
@@ -6429,7 +6454,8 @@ function getPendingJobInvoices(jobs, accInvoices) {
   return (jobs||[]).filter(j => j &&
     (parseFloat(j.stage)||0) >= INSTALL_STAGE &&
     !j.invoiceNum && !j.invoiceCreated &&
-    !manualJobRefs.has(j.num)
+    !manualJobRefs.has(j.num) &&
+    !jobCancelledReplacedInvoice(j, accInvoices)
   );
 }
 
@@ -23112,6 +23138,22 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
             }
             const invoiceCreated  = !!job.invoiceCreated || (!!job.invoiceNum && job.stage>=9);
             const canCreateInvoice= job.stage>=INSTALL_STAGE;
+            // 2026-12-01: this job's invoice was cancelled and the work re-invoiced
+            // on another document — show that, never a second "Create Invoice".
+            const _cancelledRepl = !invoiceCreated ? jobCancelledReplacedInvoice(job, accInvoices) : null;
+            if(_cancelledRepl){
+              return (
+                <div className="flex items-center gap-2 text-xs bg-gray-50 border border-gray-200 rounded-xl px-4 py-2.5">
+                  <span className="text-gray-500 font-semibold">🚫 Invoice <span className="font-mono line-through">{_cancelledRepl.number}</span> — {invoiceCancelledLabel(_cancelledRepl)} → replaced by <span className="font-mono font-bold">{_cancelledRepl.replacedBy}</span>. This job is not billable again.</span>
+                  {onOpenInvoice&&(
+                    <button onClick={()=>onOpenInvoice({id:_cancelledRepl.id})}
+                      className="text-xs bg-gray-600 hover:bg-gray-700 text-white font-bold px-3 py-1.5 rounded-xl">
+                      View Cancelled Invoice
+                    </button>
+                  )}
+                </div>
+              );
+            }
             if(!invoiceCreated){
               return canCreateInvoice ? (
                 // POST-MIGRATION STABILIZATION (2026-08-24) — CONCURRENCY.
