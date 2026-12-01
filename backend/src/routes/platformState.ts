@@ -114,6 +114,12 @@ const STATE_ARRAY_KEYS = [
   // record counts and given the stable-id merge, so one user's save never drops another user's follow-up. Records are
   // only ever soft-removed (a `removed` flag), never deleted. Mirrored in index.html STATE_SECTIONS / BACKEND_MERGE_SECTIONS.
   'quoteFollowUps',
+  // 2026-12-01: Calculators' shared material price book and rates (Sign Job / Architectural Film / Vehicle Wrap).
+  // Given the stable-id merge + revision check so two users saving price-book edits at the same instant cannot
+  // silently overwrite each other: a save built on a stale read is refused (409) and the dashboard merges again
+  // on fresh data (sj3WayMerge in index.html). Removals travel in _deletedIds. Mirrored in index.html
+  // STATE_SECTIONS / BACKEND_MERGE_SECTIONS.
+  'calcMaterials', 'calcSettings',
 ];
 
 // Sections whose sudden loss is most consequential for the business — used
@@ -144,6 +150,12 @@ const PROTECTED_SECTIONS = [
   // record counts and given the stable-id merge, so one user's save never drops another user's follow-up. Records are
   // only ever soft-removed (a `removed` flag), never deleted. Mirrored in index.html STATE_SECTIONS / BACKEND_MERGE_SECTIONS.
   'quoteFollowUps',
+  // 2026-12-01: Calculators' shared material price book and rates (Sign Job / Architectural Film / Vehicle Wrap).
+  // Given the stable-id merge + revision check so two users saving price-book edits at the same instant cannot
+  // silently overwrite each other: a save built on a stale read is refused (409) and the dashboard merges again
+  // on fresh data (sj3WayMerge in index.html). Removals travel in _deletedIds. Mirrored in index.html
+  // STATE_SECTIONS / BACKEND_MERGE_SECTIONS.
+  'calcMaterials', 'calcSettings',
 ];
 
 function arr(v: unknown): any[] {

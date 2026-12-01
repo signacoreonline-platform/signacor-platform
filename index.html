@@ -11959,8 +11959,21 @@ function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies,
     if (!setInventory) return;
     setSaveStdItemLine(line);
   }
+  // 2026-12-01: estimates from the Sign Job / Film / Vehicle calculators carry
+  // their design charge separately (designFee + itemsNoDesign), so the user
+  // decides here how it meets this quote's own Design & Setup fee.
+  //   fee    — the design charge becomes the Design & Setup fee (not below the minimum)
+  //   addfee — it is added to the fee already on this quote
+  //   lines  — it stays inside the line prices; the fee is left as it is
+  //   omit   — it is left out; the fee already on this quote covers design
+  const [calcDesignChoice,setCalcDesignChoice]=useState('fee');
   function importFromCalc(calc) {
-    const newLines = calc.items.map(it=>({
+    const _hasDesign = !!(calc && calc.sjData && Number(calc.designFee)>0.004 && Array.isArray(calc.itemsNoDesign));
+    const _choice = _hasDesign ? calcDesignChoice : 'lines';
+    const _src = _choice==='lines' ? (calc.items||[]) : calc.itemsNoDesign;
+    if(_choice==='fee')    setSetupFee(String(Math.max(SGR_SETUP_FEE_MIN, Math.round(Number(calc.designFee)*100)/100)));
+    if(_choice==='addfee') setSetupFee(String(Math.round(((parseFloat(setupFee)||0) + Number(calc.designFee))*100)/100));
+    const newLines = _src.map(it=>({
       id: Date.now()+Math.random(),
       itemId: null,
       desc:      it.desc||'',
@@ -12462,6 +12475,12 @@ function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies,
                   <button type="button" onClick={()=>setShowCalcPicker(false)} className="text-white/70 hover:text-white text-xl font-bold">×</button>
                 </div>
                 <div className="overflow-y-auto flex-1 p-4 space-y-2">
+                  {(savedCalcs||[]).some(c=>c&&c.sjData&&Number(c.designFee)>0.004)&&(()=>{ const _fee=parseFloat(setupFee)||0; const _f=n=>'R '+(Number(n)||0).toFixed(2); return (
+                    <div className="border border-blue-200 bg-blue-50 rounded-xl p-3 text-xs text-blue-900 space-y-1">
+                      <p className="font-bold">Design charge from the Sign Job / Film / Vehicle calculators — this quote's Design & Setup fee is {_f(_fee)}</p>
+                      {[['fee','Use it as the Design & Setup fee (replaces '+_f(_fee)+'; not below '+_f(SGR_SETUP_FEE_MIN)+')'],['addfee','Add it to the Design & Setup fee ('+_f(_fee)+' + the design charge)'],['lines','Keep it in the line prices — the fee stays '+_f(_fee)],['omit','Leave it out — the fee of '+_f(_fee)+' covers design']].map(([v,l])=>(
+                        <label key={v} className="flex items-center gap-2 cursor-pointer"><input type="radio" name="calc-design-choice" checked={calcDesignChoice===v} onChange={()=>setCalcDesignChoice(v)} className="accent-blue-700"/>{l}</label>))}
+                    </div>); })()}
                   {(savedCalcs||[]).map(c=>(
                     <button key={c.id} type="button" onClick={()=>importFromCalc(c)}
                       className="w-full text-left border border-gray-200 rounded-xl p-4 hover:border-blue-400 hover:bg-blue-50 transition-all">
@@ -12472,11 +12491,11 @@ function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies,
                             <span className="text-sm font-bold text-gray-800 truncate">{c.name}</span>
                           </div>
                           {c.clientRef&&<p className="text-xs text-gray-500">{c.clientRef}</p>}
-                          <p className="text-xs text-gray-400">{c.date} · {c.items.length} items · Markup {c.markup}%</p>
+                          <p className="text-xs text-gray-400">{c.sjData?(c.kind==='film'?'🎞 Film · ':c.kind==='vehicle'?'🚗 Vehicle · ':'📐 Sign Job · '):''}{c.date} · {c.items.length} items · Markup {c.markup}%{c.sjData&&Number(c.designFee)>0.004?' · design R '+Number(c.designFee).toFixed(2):''}</p>
                         </div>
                         <div className="text-right flex-shrink-0">
                           <p className="text-sm font-black text-brand-600">R {Number(c.sellIncVat||0).toFixed(2)}</p>
-                          <p className="text-xs text-gray-400">incl. VAT</p>
+                          <p className="text-xs text-gray-400">incl. VAT{c.sjData?' · R '+Number(c.sellExVat||0).toFixed(2)+' excl.':''}</p>
                         </div>
                       </div>
                     </button>
@@ -23685,539 +23704,6 @@ function JobsPage({ jobs, setJobs, quotes, setQuotes, companies, user, entityFil
   );
 }
 
-/* ═══════════════════════════════════════════════════════════════
-   VINYL CALCULATOR  — section-based with checkboxes
-═══════════════════════════════════════════════════════════════ */
-const VINYL_WASTE   = { flat:1.10, curved:1.20, contour:1.35 };
-const VINYL_HRS_M2  = { flat:0.35, curved:0.55, contour:0.75 }; // hrs per gross m²
-const DEFAULT_ROLL_W = 1.37;
-
-const DEFAULT_VINYL_SECTIONS = [
-  { id:1, name:'Main Fascia Panel',   w:4.0, h:0.8, surface:'flat',    qty:1, selected:true  },
-  { id:2, name:'Window Graphic',      w:1.2, h:0.6, surface:'flat',    qty:2, selected:true  },
-  { id:3, name:'Door Panel',          w:0.9, h:2.1, surface:'flat',    qty:1, selected:false },
-  { id:4, name:'Curved Column',       w:0.6, h:1.5, surface:'curved',  qty:2, selected:false },
-  { id:5, name:'Contour Surface',     w:1.0, h:0.8, surface:'contour', qty:1, selected:false },
-];
-
-function VinylCalc() {
-  const [sections,   setSections]   = useState(DEFAULT_VINYL_SECTIONS.map(s=>({...s})));
-  const [rollW,      setRollW]      = useState(String(DEFAULT_ROLL_W));
-  const [matRate,    setMatRate]    = useState('285');
-  const [labRate,    setLabRate]    = useState('220');
-  const [manualHrs,  setManualHrs]  = useState('');
-  const [hrsLocked,  setHrsLocked]  = useState(false);
-  const [manualArea, setManualArea] = useState('');
-  const [areaLocked, setAreaLocked] = useState(false);
-  const [sellPrice,  setSellPrice]  = useState('');
-  const [result,     setResult]     = useState(null);
-  const selectAllRef = useRef(null);
-  const nextId       = useRef(6);
-
-  const rw       = parseFloat(rollW)||DEFAULT_ROLL_W;
-  const selected = sections.filter(s=>s.selected);
-  const allSel   = selected.length===sections.length;
-
-  // Per-section computed values
-  const sectionData = sections.map(s=>{
-    const netArea  = s.w * s.h * s.qty;
-    const waste    = VINYL_WASTE[s.surface]||1.10;
-    const grossArea= netArea * waste;
-    const ppr      = s.w>0 ? Math.max(1,Math.floor(rw/s.w)) : 1;
-    const rollLen  = s.qty>0 ? Math.ceil(s.qty/ppr)*s.h*waste : 0;
-    const autoH    = grossArea * (VINYL_HRS_M2[s.surface]||0.35);
-    return {...s, netArea, grossArea, ppr, rollLen, autoH};
-  });
-
-  const selData        = sectionData.filter(s=>s.selected);
-  const totalNet       = selData.reduce((s,x)=>s+x.netArea,   0);
-  const totalGross     = selData.reduce((s,x)=>s+x.grossArea, 0);
-  const totalRollLen   = selData.reduce((s,x)=>s+x.rollLen,   0);
-  const autoHrs        = selData.reduce((s,x)=>s+x.autoH,     0);
-
-  // Manual total m² override — skip entering per-section sizes entirely
-  const manualAreaVal = parseFloat(manualArea)||0;
-  const effGross       = areaLocked ? manualAreaVal : totalGross;
-  const effRollLen     = areaLocked ? (rw>0 ? effGross/rw : 0) : totalRollLen;
-  const canCalc         = selected.length>0 || (areaLocked && manualAreaVal>0);
-
-  // Keep auto hours updated when selection changes (unless locked)
-  useEffect(()=>{
-    if(!hrsLocked) setManualHrs(autoHrs.toFixed(1));
-  },[totalGross, hrsLocked]);
-
-  useEffect(()=>{
-    if(selectAllRef.current) selectAllRef.current.indeterminate = selected.length>0 && selected.length<sections.length;
-  },[selected.length, sections.length]);
-
-  const toggleAll  = e => { setSections(prev=>prev.map(s=>({...s,selected:e.target.checked}))); setResult(null); };
-  const toggleOne  = id => { setSections(prev=>prev.map(s=>s.id===id?{...s,selected:!s.selected}:s)); setResult(null); };
-  const updateSec  = (id,f,v) => { setSections(prev=>prev.map(s=>s.id===id?{...s,[f]:f==='name'||f==='surface'?v:(parseFloat(v)||0)}:s)); setResult(null); };
-  const addSection = () => { setSections(prev=>[...prev,{id:nextId.current++,name:'New Section',w:1.0,h:1.0,surface:'flat',qty:1,selected:true}]); };
-  const removeSection = id => { setSections(prev=>prev.filter(s=>s.id!==id)); setResult(null); };
-
-  function calculate() {
-    if(!canCalc) return;
-    const mat  = parseFloat(matRate)||0;
-    const lab  = parseFloat(labRate)||0;
-    const hrs  = parseFloat(manualHrs)||autoHrs;
-    const sell = parseFloat(sellPrice)||0;
-    const matCost  = effRollLen * mat;
-    const labCost  = hrs * lab;
-    const total    = matCost + labCost;
-    const profit   = sell - total;
-    const margin   = sell>0 ? profit/sell*100 : null;
-    setResult({ totalNet, totalGross:effGross, totalRollLen:effRollLen, matCost, labCost, hrs, total, profit, margin, sections:selData });
-  }
-
-  const surfOpts = [['flat','Flat +10%'],['curved','Curved +20%'],['contour','Contour +35%']];
-
-  return (
-    <div className="space-y-4">
-      {/* Top bar */}
-      <div className="bg-white rounded-2xl border p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div>
-            <h3 className="font-bold text-gray-700">Architectural Film Calculator</h3>
-            <p className="text-xs text-gray-400 mt-0.5">Add sections, tick what's included, edit any dimension or surface type</p>
-          </div>
-          <button onClick={addSection} className="flex items-center gap-1.5 bg-gray-800 hover:bg-gray-900 text-white rounded-xl px-3 py-2 text-xs font-bold transition-colors">＋ Add Section</button>
-        </div>
-
-        {/* Section table */}
-        <div className="border border-gray-200 rounded-xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-xs min-w-[680px]">
-              <thead className="bg-gray-50 border-b border-gray-200">
-                <tr>
-                  <th className="px-3 py-2.5 text-left w-8">
-                    <input ref={selectAllRef} type="checkbox" checked={allSel} onChange={toggleAll} className="w-4 h-4 rounded accent-orange-500 cursor-pointer"/>
-                  </th>
-                  <th className="px-2 py-2.5 text-left font-semibold text-gray-500">Section Name</th>
-                  <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-20">Width (m)</th>
-                  <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-20">Height (m)</th>
-                  <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-12">Qty</th>
-                  <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-32">Surface Type</th>
-                  <th className="px-2 py-2.5 text-right font-semibold text-gray-500 w-20">Net m²</th>
-                  <th className="px-2 py-2.5 text-right font-semibold text-gray-500 w-20">Gross m²</th>
-                  <th className="px-2 py-2.5 text-right font-semibold text-gray-500 w-20">Roll (m)</th>
-                  <th className="px-2 py-2.5 w-8"></th>
-                </tr>
-              </thead>
-              <tbody>
-                {sections.map(s=>{
-                  const sd=sectionData.find(x=>x.id===s.id)||{netArea:0,grossArea:0,rollLen:0};
-                  return (
-                    <tr key={s.id} className={`border-b border-gray-50 transition-opacity ${s.selected?'':'opacity-35'}`}>
-                      <td className="px-3 py-1.5">
-                        <input type="checkbox" checked={s.selected} onChange={()=>toggleOne(s.id)} className="w-4 h-4 rounded accent-orange-500 cursor-pointer"/>
-                      </td>
-                      <td className="px-2 py-1.5">
-                        <input type="text" value={s.name} onChange={e=>updateSec(s.id,'name',e.target.value)} disabled={!s.selected}
-                          className="w-full border border-gray-200 rounded-lg px-2 py-1 text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-transparent disabled:border-transparent disabled:text-gray-400"/>
-                      </td>
-                      <td className="px-2 py-1.5 text-center"><input type="number" value={s.w} onChange={e=>updateSec(s.id,'w',e.target.value)} disabled={!s.selected} step="0.01" min="0" className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-center text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300"/></td>
-                      <td className="px-2 py-1.5 text-center"><input type="number" value={s.h} onChange={e=>updateSec(s.id,'h',e.target.value)} disabled={!s.selected} step="0.01" min="0" className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-center text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300"/></td>
-                      <td className="px-2 py-1.5 text-center"><input type="number" value={s.qty} onChange={e=>updateSec(s.id,'qty',e.target.value)} disabled={!s.selected} min="1" className="w-12 border border-gray-200 rounded-lg px-2 py-1 text-center text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300"/></td>
-                      <td className="px-2 py-1.5">
-                        <select value={s.surface} onChange={e=>updateSec(s.id,'surface',e.target.value)} disabled={!s.selected}
-                          className="w-full border border-gray-200 rounded-lg px-2 py-1 text-xs bg-white focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300">
-                          {surfOpts.map(([v,l])=><option key={v} value={v}>{l}</option>)}
-                        </select>
-                      </td>
-                      <td className={`px-2 py-1.5 text-right font-mono ${s.selected?'text-gray-600':'text-gray-300'}`}>{sd.netArea.toFixed(2)}</td>
-                      <td className={`px-2 py-1.5 text-right font-mono font-semibold ${s.selected?'text-brand-600':'text-gray-300'}`}>{sd.grossArea.toFixed(2)}</td>
-                      <td className={`px-2 py-1.5 text-right font-mono ${s.selected?'text-gray-600':'text-gray-300'}`}>{sd.rollLen.toFixed(2)}</td>
-                      <td className="px-2 py-1.5">
-                        <button onClick={()=>removeSection(s.id)} className="text-red-300 hover:text-red-500 font-bold text-base leading-none" title="Remove">✕</button>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-              <tfoot className="bg-gray-50 border-t border-gray-200">
-                <tr>
-                  <td colSpan={6} className="px-3 py-2 text-xs font-bold text-gray-500">{selected.length} of {sections.length} sections selected</td>
-                  <td className="px-2 py-2 text-right text-xs font-black text-gray-700">{totalNet.toFixed(2)}</td>
-                  <td className="px-2 py-2 text-right text-xs font-black text-brand-600">{totalGross.toFixed(2)}</td>
-                  <td className="px-2 py-2 text-right text-xs font-black text-gray-700">{totalRollLen.toFixed(2)}</td>
-                  <td></td>
-                </tr>
-              </tfoot>
-            </table>
-          </div>
-        </div>
-
-        {/* Manual total m² override — skip per-section sizes entirely */}
-        <div className="bg-gray-50 rounded-xl border border-gray-200 p-3 flex flex-wrap items-end gap-3">
-          <div className="flex-1 min-w-[220px]">
-            <label className="text-xs text-gray-500 mb-1 block">
-              Total m² Override {areaLocked?<span className="text-brand-500 font-semibold">(manual — section table ignored)</span>:<span className="text-gray-400">(optional — skip entering section sizes)</span>}
-            </label>
-            <div className="flex gap-1.5">
-              <input type="number" value={manualArea} step="0.01" min="0" placeholder="e.g. 25.5"
-                onChange={e=>{setManualArea(e.target.value);setAreaLocked(true);setResult(null);}}
-                className="flex-1 border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-              {areaLocked&&<button onClick={()=>{setAreaLocked(false);setManualArea('');setResult(null);}} title="Use section table instead" className="px-2 border border-gray-200 rounded-xl text-xs text-gray-500 hover:bg-gray-50">↺</button>}
-            </div>
-          </div>
-        </div>
-
-        {/* Pricing & settings */}
-        <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Roll Width (m)</label>
-            <input type="number" value={rollW} onChange={e=>{setRollW(e.target.value);setResult(null);}} step="0.01"
-              className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Material Rate (R/m)</label>
-            <input type="number" value={matRate} onChange={e=>setMatRate(e.target.value)}
-              className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Labour Rate (R/hr)</label>
-            <input type="number" value={labRate} onChange={e=>setLabRate(e.target.value)}
-              className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">
-              Labour Hours {hrsLocked?<span className="text-brand-500 font-semibold">(manual)</span>:<span className="text-gray-400">(auto: {autoHrs.toFixed(1)}h)</span>}
-            </label>
-            <div className="flex gap-1.5">
-              <input type="number" value={manualHrs} step="0.5"
-                onChange={e=>{setManualHrs(e.target.value);setHrsLocked(true);}}
-                className="flex-1 border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-              {hrsLocked&&<button onClick={()=>{setHrsLocked(false);setManualHrs(autoHrs.toFixed(1));}} title="Reset to auto" className="px-2 border border-gray-200 rounded-xl text-xs text-gray-500 hover:bg-gray-50">↺</button>}
-            </div>
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Sell Price (R)</label>
-            <input type="number" value={sellPrice} onChange={e=>setSellPrice(e.target.value)}
-              className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          </div>
-        </div>
-
-        {/* Live costing preview — updates instantly, no sell price or Calculate click needed */}
-        <div className="bg-gray-50 rounded-xl border border-gray-200 p-4 grid grid-cols-3 gap-3 text-center">
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Material Cost</p>
-            <p className="text-sm font-bold text-gray-700">{zar(effRollLen*(parseFloat(matRate)||0))}</p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Labour Cost</p>
-            <p className="text-sm font-bold text-gray-700">{zar((parseFloat(manualHrs)||autoHrs)*(parseFloat(labRate)||0))}</p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Total Costing (before markup)</p>
-            <p className="text-sm font-black text-brand-600">{zar(effRollLen*(parseFloat(matRate)||0) + (parseFloat(manualHrs)||autoHrs)*(parseFloat(labRate)||0))}</p>
-          </div>
-        </div>
-
-        <button onClick={calculate} disabled={!canCalc}
-          className="w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl py-3 text-sm transition-colors">
-          {canCalc?`Calculate (${areaLocked?`manual ${manualAreaVal.toFixed(2)} m²`:`${selected.length} section${selected.length!==1?'s':''}`})`:'Select at least one section or enter a total m²'}
-        </button>
-      </div>
-
-      {/* Results */}
-      {result&&(
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="bg-red-50 rounded-2xl border border-red-200 p-5 space-y-3">
-            <h3 className="font-bold text-brand-700">Results</h3>
-            {[
-              ['Total Net Area',           result.totalNet.toFixed(2)+' m²'],
-              ['Total Gross Area (waste)',  result.totalGross.toFixed(2)+' m²'],
-              ['Total Roll Length',         result.totalRollLen.toFixed(2)+' m'],
-              ['Labour Hours',              result.hrs.toFixed(1)+' hrs'],
-              ['Material Cost',             zar(result.matCost)],
-              ['Labour Cost',               zar(result.labCost)],
-              ['Total Cost',                zar(result.total)],
-            ].map(([k,v])=>(
-              <div key={k} className={`flex justify-between text-sm border-b border-red-100 pb-2 ${k==='Total Cost'?'font-bold':''}`}>
-                <span className="text-gray-600">{k}</span><span className="text-gray-800">{v}</span>
-              </div>
-            ))}
-            {result.margin!==null&&(
-              <div className={`rounded-xl p-4 text-center mt-2 ${result.margin>40?'bg-emerald-100 text-emerald-700':result.margin>20?'bg-yellow-100 text-yellow-700':'bg-red-100 text-red-700'}`}>
-                <p className="text-3xl font-black">{result.margin.toFixed(1)}%</p>
-                <p className="text-sm font-semibold">Gross Margin · Profit: {zar(result.profit)}</p>
-              </div>
-            )}
-          </div>
-          <div className="bg-white rounded-2xl border p-5 space-y-2">
-            <h4 className="text-sm font-bold text-gray-700 mb-3">Section Breakdown</h4>
-            {result.sections.map(s=>(
-              <div key={s.id} className="flex items-center justify-between text-xs border-b border-gray-50 pb-1.5">
-                <div>
-                  <span className="font-semibold text-gray-700">{s.name}</span>
-                  <span className="text-gray-400 ml-2">{s.qty}× {s.w}m×{s.h}m · {s.surface}</span>
-                </div>
-                <div className="text-right ml-2 flex-shrink-0">
-                  <span className="font-mono text-brand-600">{s.grossArea.toFixed(2)} m²</span>
-                  <span className="text-gray-400 ml-2">{s.rollLen.toFixed(2)} m roll</span>
-                </div>
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/* ═══════════════════════════════════════════════════════════════
-   VEHICLE WRAP CALCULATOR  — proportional hours, manual override
-═══════════════════════════════════════════════════════════════ */
-const ALL_PANELS = [
-  { name:'Hood',                 w:1.50, h:1.20 },
-  { name:'Roof',                 w:1.40, h:1.80 },
-  { name:'Trunk / Boot',         w:1.40, h:0.90 },
-  { name:'Front Left Door',      w:0.90, h:1.30 },
-  { name:'Front Right Door',     w:0.90, h:1.30 },
-  { name:'Rear Left Door',       w:0.90, h:1.30 },
-  { name:'Rear Right Door',      w:0.90, h:1.30 },
-  { name:'Left Fender',          w:0.60, h:0.90 },
-  { name:'Right Fender',         w:0.60, h:0.90 },
-  { name:'Front + Rear Bumpers', w:1.40, h:0.70 },
-];
-const BASE_HOURS_PER_PANEL = 2.4; // ~24 hrs for 10 standard panels
-
-function VehicleCalc() {
-  const nextPanelId = useRef(ALL_PANELS.length);
-  const [panels,    setPanels]    = useState(ALL_PANELS.map((p,i)=>({...p,id:i,selected:true})));
-  const [matRate,   setMatRate]   = useState('');
-  const [labRate,   setLabRate]   = useState('220');
-  const [manualHrs, setManualHrs] = useState('');
-  const [hrsLocked, setHrsLocked] = useState(false);
-  const [manualArea, setManualArea] = useState('');
-  const [areaLocked, setAreaLocked] = useState(false);
-  const [sellPrice, setSellPrice] = useState('');
-  const [result,    setResult]    = useState(null);
-  const selectAllRef = useRef(null);
-
-  const selected     = panels.filter(p=>p.selected);
-  const selectedCount= selected.length;
-  const allSelected  = selectedCount===panels.length;
-  const selectedTotal= selected.reduce((s,p)=>s+p.w*p.h, 0);
-  const autoHrs      = selectedCount>0 ? Math.round(selectedCount*BASE_HOURS_PER_PANEL*10)/10 : 0;
-
-  // Manual total m² override — skip entering per-panel sizes entirely
-  const manualAreaVal = parseFloat(manualArea)||0;
-  const effTotalArea    = areaLocked ? manualAreaVal : selectedTotal;
-  const effGrossArea    = effTotalArea * 1.15;
-  const canCalc          = selectedCount>0 || (areaLocked && manualAreaVal>0);
-
-  useEffect(()=>{
-    if(!hrsLocked) setManualHrs(autoHrs.toFixed(1));
-  },[selectedCount, hrsLocked]);
-
-  useEffect(()=>{
-    if(selectAllRef.current) selectAllRef.current.indeterminate = selectedCount>0 && selectedCount<panels.length;
-  },[selectedCount, panels.length]);
-
-  const toggleAll  = e   => { setPanels(prev=>prev.map(p=>({...p,selected:e.target.checked}))); setResult(null); };
-  const toggleOne  = id  => { setPanels(prev=>prev.map(p=>p.id===id?{...p,selected:!p.selected}:p)); setResult(null); };
-  const updateDim  = (id,f,v) => { setPanels(prev=>prev.map(p=>p.id===id?{...p,[f]:parseFloat(v)||0}:p)); setResult(null); };
-  const updateName = (id,v)   => { setPanels(prev=>prev.map(p=>p.id===id?{...p,name:v}:p)); };
-  const addPanel   = ()  => { setPanels(prev=>[...prev,{id:nextPanelId.current++,name:'Custom Panel',w:1.0,h:1.0,selected:true}]); setResult(null); };
-  const removePanel= id  => { setPanels(prev=>prev.filter(p=>p.id!==id)); setResult(null); };
-  const applyPreset= n   => { setPanels(prev=>prev.map((p,i)=>({...p,selected:i<n}))); setResult(null); };
-
-  function calculate() {
-    if(!canCalc) return;
-    const totalArea = effTotalArea;
-    const grossArea = effGrossArea;
-    const hrs       = parseFloat(manualHrs)||autoHrs;
-    const mat       = parseFloat(matRate)||0;
-    const lab       = parseFloat(labRate)||0;
-    const sell      = parseFloat(sellPrice)||0;
-    const cost      = grossArea*mat + hrs*lab;
-    const profit    = sell - cost;
-    const margin    = sell>0 ? profit/sell*100 : null;
-    setResult({ total:totalArea.toFixed(2), gross:grossArea.toFixed(2), hrs:hrs.toFixed(1), cost, profit, margin, count:selectedCount });
-  }
-
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-      {/* Left */}
-      <div className="bg-white rounded-2xl border p-5 space-y-4">
-        <div>
-          <h3 className="font-bold text-gray-700">Vehicle Wrap Calculator</h3>
-          <p className="text-xs text-gray-400 mt-0.5">Tick panels · Edit sizes · 15% waste · 24 hrs for full wrap, scales down by panel count</p>
-        </div>
-
-        {/* Presets */}
-        <div>
-          <label className="text-xs font-semibold text-gray-500 mb-2 block">Quick Select Preset</label>
-          <div className="grid grid-cols-3 gap-2">
-            {[['Full Wrap',10],['Partial',6],['Custom',4]].map(([l,n])=>(
-              <button key={l} onClick={()=>applyPreset(n)}
-                className="py-1.5 rounded-xl text-xs font-semibold border border-gray-200 text-gray-600 hover:border-brand-400 hover:text-brand-600 hover:bg-brand-50 transition-all">
-                {l}<br/><span className="font-normal opacity-60">{n} panels</span>
-              </button>
-            ))}
-          </div>
-        </div>
-
-        {/* Panel table */}
-        <div className="border border-gray-200 rounded-xl overflow-hidden">
-          <div className="flex items-center justify-between px-3 py-2 bg-white border-b border-gray-100">
-            <span className="text-xs font-semibold text-gray-500">{panels.length} panels</span>
-            <button onClick={addPanel} className="flex items-center gap-1 bg-gray-800 hover:bg-gray-900 text-white rounded-lg px-2.5 py-1 text-xs font-bold transition-colors">+ Add Panel</button>
-          </div>
-          <table className="w-full text-xs">
-            <thead className="bg-gray-50 border-b border-gray-200">
-              <tr>
-                <th className="px-3 py-2.5 text-left w-8"><input ref={selectAllRef} type="checkbox" checked={allSelected} onChange={toggleAll} className="w-4 h-4 rounded accent-orange-500 cursor-pointer"/></th>
-                <th className="px-2 py-2.5 text-left font-semibold text-gray-500">Panel</th>
-                <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-20">Width (m)</th>
-                <th className="px-2 py-2.5 text-center font-semibold text-gray-500 w-20">Height (m)</th>
-                <th className="px-2 py-2.5 text-right font-semibold text-gray-500 w-16">Area m²</th>
-                <th className="w-6"></th>
-              </tr>
-            </thead>
-            <tbody>
-              {panels.map(p=>(
-                <tr key={p.id} className={`border-b border-gray-50 transition-opacity ${p.selected?'':'opacity-35'}`}>
-                  <td className="px-3 py-2"><input type="checkbox" checked={p.selected} onChange={()=>toggleOne(p.id)} className="w-4 h-4 rounded accent-orange-500 cursor-pointer"/></td>
-                  <td className={`px-2 py-1.5 font-medium ${p.selected?'text-gray-700':'text-gray-400'}`}>
-                    <input type="text" value={p.name} onChange={e=>updateName(p.id,e.target.value)} className="w-full border-0 bg-transparent focus:ring-1 focus:ring-brand-400 rounded px-1 py-0.5 text-xs font-medium" />
-                  </td>
-                  <td className="px-2 py-1.5 text-center"><input type="number" value={p.w} min="0" step="0.01" onChange={e=>updateDim(p.id,'w',e.target.value)} disabled={!p.selected} className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-center text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300"/></td>
-                  <td className="px-2 py-1.5 text-center"><input type="number" value={p.h} min="0" step="0.01" onChange={e=>updateDim(p.id,'h',e.target.value)} disabled={!p.selected} className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-center text-xs focus:ring-1 focus:ring-brand-400 disabled:bg-gray-50 disabled:text-gray-300"/></td>
-                  <td className={`px-2 py-2 text-right font-mono ${p.selected?'text-gray-600 font-semibold':'text-gray-300'}`}>{(p.w*p.h).toFixed(2)}</td>
-                  <td className="px-1 py-2 text-center">
-                    <button onClick={()=>removePanel(p.id)} title="Remove panel" className="text-gray-300 hover:text-red-400 transition-colors text-sm leading-none">×</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-            <tfoot className="bg-gray-50 border-t border-gray-200">
-              <tr>
-                <td colSpan={5} className="px-3 py-2 text-xs font-bold text-gray-600">{selectedCount} of {panels.length} panels · Auto hours: <span className="text-brand-600">{autoHrs.toFixed(1)} hrs</span></td>
-                <td className="px-2 py-2 text-right text-xs font-black text-brand-600">{selectedTotal.toFixed(2)}</td>
-              </tr>
-            </tfoot>
-          </table>
-        </div>
-
-        {/* Manual total m² override — skip per-panel sizes entirely */}
-        <div className="bg-gray-50 rounded-xl border border-gray-200 p-3 flex flex-wrap items-end gap-3">
-          <div className="flex-1 min-w-[220px]">
-            <label className="text-xs text-gray-500 mb-1 block">
-              Total m² Override {areaLocked?<span className="text-brand-500 font-semibold">(manual — panel table ignored)</span>:<span className="text-gray-400">(optional — skip entering panel sizes)</span>}
-            </label>
-            <div className="flex gap-1.5">
-              <input type="number" value={manualArea} step="0.01" min="0" placeholder="e.g. 12.5"
-                onChange={e=>{setManualArea(e.target.value);setAreaLocked(true);setResult(null);}}
-                className="flex-1 border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-              {areaLocked&&<button onClick={()=>{setAreaLocked(false);setManualArea('');setResult(null);}} title="Use panel table instead" className="px-2 border border-gray-200 rounded-xl text-xs text-gray-500 hover:bg-gray-50">↺</button>}
-            </div>
-          </div>
-        </div>
-
-        {/* Pricing */}
-        <div className="grid grid-cols-2 gap-3">
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Material Rate (R/m²)</label>
-            <input type="number" value={matRate} onChange={e=>setMatRate(e.target.value)} className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400" placeholder="e.g. 450"/>
-          </div>
-          <div>
-            <label className="text-xs text-gray-500 mb-1 block">Labour Rate (R/hr)</label>
-            <input type="number" value={labRate} onChange={e=>setLabRate(e.target.value)} className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          </div>
-        </div>
-
-        {/* Labour hours with manual override */}
-        <div>
-          <div className="flex items-center justify-between mb-1">
-            <label className="text-xs text-gray-500">
-              Labour Hours
-              {hrsLocked
-                ? <span className="ml-1 text-brand-500 font-semibold">(manually set)</span>
-                : <span className="ml-1 text-gray-400">(auto from panel count)</span>}
-            </label>
-            {hrsLocked&&<button onClick={()=>{setHrsLocked(false);setManualHrs(autoHrs.toFixed(1));}} className="text-xs text-gray-400 hover:text-brand-500 font-semibold">↺ Reset to auto ({autoHrs.toFixed(1)}h)</button>}
-          </div>
-          <input type="number" value={manualHrs} step="0.5" min="0"
-            onChange={e=>{setManualHrs(e.target.value);setHrsLocked(true);}}
-            className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400"/>
-          <p className="text-xs text-gray-400 mt-1">Formula: {selectedCount} panels ÷ 10 × 24 hrs = <strong>{autoHrs.toFixed(1)} hrs</strong>. Edit above to override.</p>
-        </div>
-
-        <div>
-          <label className="text-xs text-gray-500 mb-1 block">Sell Price (R)</label>
-          <input type="number" value={sellPrice} onChange={e=>setSellPrice(e.target.value)} className="w-full border border-gray-300 rounded-xl px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400" placeholder="0.00"/>
-        </div>
-
-        {/* Live costing preview — updates instantly, no sell price or Calculate click needed */}
-        <div className="bg-gray-50 rounded-xl border border-gray-200 p-4 grid grid-cols-3 gap-3 text-center">
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Material Cost</p>
-            <p className="text-sm font-bold text-gray-700">{zar(effGrossArea*(parseFloat(matRate)||0))}</p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Labour Cost</p>
-            <p className="text-sm font-bold text-gray-700">{zar((parseFloat(manualHrs)||autoHrs)*(parseFloat(labRate)||0))}</p>
-          </div>
-          <div>
-            <p className="text-xs text-gray-400 mb-0.5">Total Costing (before markup)</p>
-            <p className="text-sm font-black text-brand-600">{zar(effGrossArea*(parseFloat(matRate)||0) + (parseFloat(manualHrs)||autoHrs)*(parseFloat(labRate)||0))}</p>
-          </div>
-        </div>
-
-        <button onClick={calculate} disabled={!canCalc}
-          className="w-full bg-brand-500 hover:bg-brand-600 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold rounded-xl py-3 text-sm transition-colors">
-          {canCalc?`Calculate (${areaLocked?`manual ${manualAreaVal.toFixed(2)} m²`:`${selectedCount} panel${selectedCount!==1?'s':''}`}, ${parseFloat(manualHrs)||autoHrs}h)`:'Select at least one panel or enter a total m²'}
-        </button>
-      </div>
-
-      {/* Right / Results */}
-      {result ? (
-        <div className="bg-red-50 rounded-2xl border border-red-200 p-5 space-y-3">
-          <h3 className="font-bold text-brand-700">Wrap Results</h3>
-          {[
-            ['Panels Selected',                 result.count+' panels'      ],
-            ['Total Panel Area',                result.total+' m²'          ],
-            ['Gross Area (15% waste)',           result.gross+' m²'          ],
-            ['Labour Hours Used',               result.hrs+' hrs @ R '+labRate+'/hr'],
-            ['Material Cost',                   zar(parseFloat(result.gross)*(parseFloat(matRate)||0))],
-            ['Labour Cost',                     zar(parseFloat(result.hrs)*(parseFloat(labRate)||0))  ],
-            ['Total Cost',                      zar(result.cost)             ],
-          ].map(([k,v])=>(
-            <div key={k} className={`flex justify-between text-sm border-b border-red-100 pb-2 ${k==='Total Cost'?'font-bold':''}`}>
-              <span className="text-gray-600">{k}</span><span className="text-gray-800">{v}</span>
-            </div>
-          ))}
-          {result.margin!==null&&(
-            <div className={`rounded-xl p-4 text-center mt-2 ${result.margin>40?'bg-emerald-100 text-emerald-700':result.margin>20?'bg-yellow-100 text-yellow-700':'bg-red-100 text-red-700'}`}>
-              <p className="text-3xl font-black">{result.margin.toFixed(1)}%</p>
-              <p className="text-sm font-semibold">Gross Margin · Profit: {zar(result.profit)}</p>
-              <p className="text-xs mt-1 opacity-70">{result.margin>40?'✅ Excellent':result.margin>20?'⚡ Acceptable':'⚠️ Low — consider repricing'}</p>
-            </div>
-          )}
-          <div className="bg-white rounded-xl border border-red-100 p-3">
-            <p className="text-xs font-semibold text-gray-500 mb-2">Panels included:</p>
-            {panels.filter(p=>p.selected).map(p=>(
-              <div key={p.id} className="flex justify-between text-xs py-0.5 text-gray-600">
-                <span>{p.name}</span>
-                <span className="font-mono text-gray-400">{p.w}m × {p.h}m = {(p.w*p.h).toFixed(2)} m²</span>
-              </div>
-            ))}
-          </div>
-        </div>
-      ) : (
-        <div className="bg-gray-50 rounded-2xl border border-dashed border-gray-300 flex flex-col items-center justify-center p-10 text-gray-400 text-center">
-          <span className="text-4xl mb-3">🚗</span>
-          <p className="text-sm font-medium text-gray-500">Tick panels, adjust sizes if needed</p>
-          <p className="text-xs mt-1">Enter pricing and click Calculate</p>
-        </div>
-      )}
-    </div>
-  );
-}
-
 /* ═══════════════════════════════════════════
    SIGNAGE COST CALCULATOR — DATA
 ═══════════════════════════════════════════ */
@@ -24927,6 +24413,14 @@ const CAT_INV_MAP = {
   machining:    [],
 };
 
+// 2026-12-01: m² from width × height (mm) × pieces on a Signage Costing row; null when no sizes.
+function sgrSigDimArea(it){
+  const w=sjNum(it&&it.w), h=sjNum(it&&it.h);
+  if(!(w>0&&h>0)) return null;
+  const n=Math.max(1, Math.round(sjNum(it.pcs)||1));
+  return Math.round(w*h*n/1e6*10000)/10000;
+}
+function sgrSigDimLabel(it){ return (it&&it.unit==='m²'&&sgrSigDimArea(it)!==null) ? (sjNum(it.w)+' × '+sjNum(it.h)+' mm'+(Math.max(1,Math.round(sjNum(it.pcs)||1))>1?' × '+Math.max(1,Math.round(sjNum(it.pcs)||1)):'')) : ''; }
 function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteProducts, inventory, setInventory }) {
   const [projectName,  setProjectName]  = useState('');
   const [showSaveAsProduct, setShowSaveAsProduct] = useState(false);
@@ -24978,7 +24472,13 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
   function updItem(id,field,value) {
     setItems(prev=>prev.map(it=>{
       if(it.id!==id) return it;
-      return {...it,[field]:(field==='desc'||field==='unit')?value:(parseFloat(value)||0)};
+      // 2026-12-01: m² rows may carry width × height (mm) × pieces. When both
+      // sizes are filled in, qty (m²) is worked out from them; blank sizes keep
+      // the typed m² — older saved calculations have no sizes and reopen as typed.
+      const isDim = field==='w'||field==='h'||field==='pcs';
+      const u = {...it,[field]:(field==='desc'||field==='unit'||isDim)?value:(parseFloat(value)||0)};
+      if(u.unit==='m²' && (isDim||field==='unit')){ const a=sgrSigDimArea(u); if(a!==null) u.qty=a; }
+      return u;
     }));
   }
   function removeItem(id){ setItems(prev=>prev.filter(it=>it.id!==id)); }
@@ -24996,7 +24496,7 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
   function printSummary() {
     const rows = CALC_CATS.filter(c=>catTotals[c.id]>0).map(c=>{
       const cItems = items.filter(it=>it.cat===c.id);
-      const iRows  = cItems.map(it=>'<tr><td style="padding:3px 24px;color:#374151;font-size:11px;">'+it.desc+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;">'+it.qty+' '+it.unit+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;">R '+fmtN(it.unitCost)+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;font-weight:600;">R '+fmtN(it.qty*it.unitCost)+'</td></tr>').join('');
+      const iRows  = cItems.map(it=>'<tr><td style="padding:3px 24px;color:#374151;font-size:11px;">'+it.desc+(sgrSigDimLabel(it)?' <span style="color:#6b7280">('+sgrSigDimLabel(it)+')</span>':'')+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;">'+it.qty+' '+it.unit+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;">R '+fmtN(it.unitCost)+'</td><td style="padding:3px 8px;text-align:right;font-size:11px;font-weight:600;">R '+fmtN(it.qty*it.unitCost)+'</td></tr>').join('');
       return '<tr style="background:#f1f5f9;"><td style="padding:5px 8px;font-weight:700;font-size:12px;color:#1a1a1a;">'+c.icon+' '+c.label+'</td><td colspan="2" style="padding:5px 8px;"></td><td style="padding:5px 8px;text-align:right;font-weight:700;color:#0000ff;font-size:12px;">R '+fmtN(catTotals[c.id])+'</td></tr>'+iRows;
     }).join('');
     const html='<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Signage Cost Sheet</title><style>*{box-sizing:border-box;margin:0;padding:0}body{font-family:Arial,sans-serif;font-size:12px;color:#1a1a1a;padding:16mm 20mm;line-height:1.5}h1{font-size:20px;font-weight:900;color:#0000ff;border-bottom:3px solid #0000ff;padding-bottom:8px;margin-bottom:14px}.meta{display:flex;gap:40px;margin-bottom:18px;font-size:11px;color:#6b7280}.meta strong{color:#111}table{width:100%;border-collapse:collapse}th{background:#1a1a1a;color:#fff;padding:6px 8px;text-align:left;font-size:11px;font-weight:700}th:nth-child(n+2){text-align:right}.tot-section{width:280px;margin-left:auto;margin-top:18px;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden}.tot-section td{padding:5px 10px;font-size:11px}.tot-section td:last-child{text-align:right;font-weight:600}.tot-footer{background:#0000ff;color:#fff;font-weight:700;padding:7px 10px;display:flex;justify-content:space-between;font-size:13px}.tot-margin{background:#eff6ff;padding:5px 10px;display:flex;justify-content:space-between;font-size:11px;color:#1d4ed8;font-weight:700}</style></head><body>'
@@ -25037,6 +24537,7 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
   }
 
   function loadCalculation(calc) {
+    if(calc && calc.sjData) return alert(calc.num+' was made in the '+(calc.kind==='film'?'Architectural Film':calc.kind==='vehicle'?'Vehicle Wrap':'Sign Job')+' calculator — open it there (Calculators → its tab → 📂 Saved).');
     if(items.length>0&&!window.confirm('Replace current items with "'+calc.name+'" ('+calc.num+')?')) return;
     setProjectName(calc.name);
     setProductNum(calc.productNum||null);
@@ -25108,10 +24609,11 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
                         <div className="hidden sm:grid grid-cols-[1fr_68px_72px_78px_80px_24px] gap-1 px-1 text-xs font-semibold text-gray-400">
                           <span>Description</span><span className="text-right">Qty</span><span>Unit</span><span className="text-right">Unit Cost</span><span className="text-right">Subtotal</span><span/>
                         </div>
-                        {catItems.map(it=>(
-                          <div key={it.id} className="grid grid-cols-[1fr_68px_72px_78px_80px_24px] gap-1 items-center bg-white rounded-lg px-1 py-1 border border-gray-100 shadow-sm">
+                        {catItems.map(it=>{ const _dimA = it.unit==='m²' ? sgrSigDimArea(it) : null; return (
+                          <div key={it.id} className="bg-white rounded-lg px-1 py-1 border border-gray-100 shadow-sm">
+                          <div className="grid grid-cols-[1fr_68px_72px_78px_80px_24px] gap-1 items-center">
                             <input className={iCls} value={it.desc} onChange={e=>updItem(it.id,'desc',e.target.value)} placeholder="Description"/>
-                            <input type="number" step="0.01" min="0" className={iCls+' text-right'} value={it.qty} onChange={e=>updItem(it.id,'qty',e.target.value)}/>
+                            <input type="number" step="0.01" min="0" className={iCls+' text-right'+(_dimA!==null?' bg-blue-50 text-blue-800 font-semibold':'')} value={it.qty} readOnly={_dimA!==null} title={_dimA!==null?'Worked out from the width × height below — clear the sizes to type m² yourself':''} onChange={e=>updItem(it.id,'qty',e.target.value)}/>
                             <select className={iCls} value={it.unit} onChange={e=>updItem(it.id,'unit',e.target.value)}>
                               {CALC_UNITS.map(u=><option key={u} value={u}>{u}</option>)}
                             </select>
@@ -25119,7 +24621,20 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
                             <div className="text-xs font-bold text-gray-800 text-right pr-1 tabular-nums">{fmt(it.qty*it.unitCost)}</div>
                             <button onClick={()=>removeItem(it.id)} className="text-gray-300 hover:text-red-500 text-lg font-bold leading-none flex items-center justify-center h-6">×</button>
                           </div>
-                        ))}
+                          {it.unit==='m²' && (
+                            <div className="flex flex-wrap items-center gap-1.5 px-1 pt-1 text-[11px] text-gray-500">
+                              <span>📐 Size</span>
+                              <input type="number" min="0" step="1" value={it.w||''} onChange={e=>updItem(it.id,'w',e.target.value)} placeholder="width" className="w-20 border border-gray-200 rounded px-1.5 py-0.5 text-right text-xs"/>
+                              <span>×</span>
+                              <input type="number" min="0" step="1" value={it.h||''} onChange={e=>updItem(it.id,'h',e.target.value)} placeholder="height" className="w-20 border border-gray-200 rounded px-1.5 py-0.5 text-right text-xs"/>
+                              <span>mm ×</span>
+                              <input type="number" min="1" step="1" value={it.pcs||''} onChange={e=>updItem(it.id,'pcs',e.target.value)} placeholder="1" className="w-14 border border-gray-200 rounded px-1.5 py-0.5 text-right text-xs"/>
+                              <span>pcs</span>
+                              {_dimA!==null ? <span className="text-blue-700 font-semibold">= {_dimA} m²</span> : <span className="text-gray-400">leave blank to type the m² yourself</span>}
+                            </div>
+                          )}
+                          </div>
+                        ); })}
                       </div>
                     )}
 
@@ -25356,12 +24871,1608 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
   );
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   SIGN JOB / ARCHITECTURAL FILM / VEHICLE WRAP CALCULATORS (2026-12-01)
+   Calculators → 📐 Sign Job · 🎞 Architectural Film · 🚗 Vehicle Wrap
+
+   ONE engine, ONE material price book, ONE set of rates for all three.
+   Width × height costing that lays every piece on the roll or sheet the
+   cheapest way, shows the waste in rand, adds hours, access equipment and
+   travel, and turns it into a quote price with markup, minimum order, VAT
+   and the quote deposit rule.
+
+   STORAGE (platform_state JSON, index.html only — no backend change):
+     calcMaterials : [ material, … ]   the shared price book (import CSV/XLSX)
+     calcSettings  : [ { id:'sj-settings', …rates },
+                       { id:'sj-vehicles', pkgMaterials, overrides } ]
+                     kept as arrays so the id-based section merge handles them.
+                     Both are saved with a THREE-WAY per-record merge
+                     (sj3WayMerge, used by App's mergeSectionArray) so two people
+                     editing the price book at the same time keep both edits; a
+                     real clash on the same field is reported, not hidden.
+     savedCalcs    : saved estimates are written here with kind 'signjob' |
+                     'film' | 'vehicle' so the quote builder's "📊 Import from
+                     Calc" picks them up. `items` carry the SELL price ex VAT per
+                     line (unitCost is what importFromCalc copies into the quote's
+                     unit price). `itemsNoDesign` + `designFee` let the quote put
+                     the design charge into its Design & Setup fee instead.
+
+   LAYOUT RULES (match the Sign Studio 2026 kit's example to the cent):
+     · usable width = roll width minus pinch-roller edges (sheet: long side)
+     · pieces across = floor((usable + gap) / (piece + gap)); every row uses
+       piece length + gap; straight or rotated, whichever uses less
+     · bleed / trim per side (job setting) is added to each piece before layout
+     · you pay for the FULL roll / sheet width × length used
+     · cut vinyl ("split"): a piece may be split between the letters into
+       strips (no overlap) when that is cheaper
+     · print / banner ("overlap"): panels with overlap ONLY when the piece
+       does not fit in one go
+     · boards ("none"): never split — a piece that doesn't fit is flagged
+     · ink on the printed area (incl. bleed); laminate on the USED area
+     · waste R = (used − net) × (material + laminate per m²)
+   ═══════════════════════════════════════════════════════════════ */
+
+// SJ-ENGINE-START
+const SJ_SETTINGS_ID = 'sj-settings';
+const SJ_VEHICLE_SETTINGS_ID = 'sj-vehicles';
+const SJ_DEFAULT_RATES = {
+  vatPct:15, rateDesign:350, rateProduction:250, rateInstall:300,
+  inkPerM2:25, lamPerM2:60, gapMm:20, overlapMm:20,
+  towerDay:350, cherryDay:1500, harnessDay:150, cherryDelivery:900,
+  kmRate:6.5, callOut:450, markupPct:35, minOrder:1500,
+  filmHrsFlat:0.35, filmHrsCurved:0.55, filmHrsContour:0.75,
+};
+const SJ_PANEL_MODES = {
+  overlap: 'Panels with overlap',
+  split:   'Split between letters',
+  none:    'Never split',
+};
+const SJ_TYPE_SUGGESTIONS = ['Cut vinyl','Print vinyl','Wrap film','Window film','Banner','Board / sheet','Magnetic','Other'];
+const SJ_SURFACES = {
+  flat:    { label:'Flat',               rate:'filmHrsFlat' },
+  curved:  { label:'Curved',             rate:'filmHrsCurved' },
+  contour: { label:'Contour / recessed', rate:'filmHrsContour' },
+};
+
+function sjNum(v){ const n = parseFloat(String(v===null||v===undefined?'':v).replace(',', '.')); return isFinite(n) ? n : 0; }
+function sjRound2(n){ return Math.round((Number(n)||0)*100)/100; }
+function sjCents(n){ return Math.round((Number(n)||0)*100); }
+function sjRoundUp50(n){ const c = Math.round((Number(n)||0)*100); return Math.ceil(c / 5000) * 50; }
+
+// Rates with defaults filled in. `calcSettings` is the platform_state array.
+function sjRatesFrom(calcSettings){
+  const rec = Array.isArray(calcSettings) ? calcSettings.find(x=>x && x.id===SJ_SETTINGS_ID) : null;
+  const out = { ...SJ_DEFAULT_RATES };
+  if(rec) Object.keys(SJ_DEFAULT_RATES).forEach(k=>{ if(rec[k]!==undefined && rec[k]!=='' && isFinite(Number(rec[k]))) out[k]=Number(rec[k]); });
+  return out;
+}
+function sjMarginFromMarkup(markupPct){ const m=Number(markupPct)||0; return m<=-100 ? 0 : m/(100+m)*100; }
+
+function sjUsable(m){
+  const w = sjNum(m && m.widthMm);
+  if(m && m.kind==='sheet') return w;
+  const u = sjNum(m && m.usableMm);
+  return u>0 && u<=w ? u : w;
+}
+
+// One orientation, whole pieces: `a` across the roll, `b` along it.
+function sjRun(a, b, pcs, U, gap, maxLen){
+  if(!(a>0) || !(b>0) || !(pcs>0) || !(U>0)) return null;
+  if(a > U + 1e-9) return null;
+  if(maxLen>0 && b > maxLen + 1e-9) return null;
+  const across = Math.max(1, Math.floor((U + gap) / (a + gap) + 1e-9));
+  const rows = Math.ceil(pcs / across);
+  return { across, rows, lengthMm: rows * (b + gap) };
+}
+// How many strips a too-wide piece needs, and how wide each strip is.
+function sjStrips(a, U, mode, ov){
+  if(mode==='split'){ const k=Math.max(1, Math.ceil(a / U - 1e-9)); return { k, w: a / k }; }
+  if(mode==='overlap'){
+    if(a <= U) return { k:1, w:a };
+    if(!(U > ov)) return null;
+    const k = Math.max(2, Math.ceil((a - ov) / (U - ov) - 1e-9));
+    return { k, w: (a + (k-1)*ov) / k };
+  }
+  return null;
+}
+
+// Lays one calculator line on its material. Pure. `trimMm` = bleed per side.
+function sjLayoutLine(line, m, rates, trimMm){
+  const W0 = sjNum(line && line.w), H0 = sjNum(line && line.h);
+  const q = Math.max(0, Math.round(sjNum(line && line.qty)));
+  const base = { netM2:0, usedM2:0, wasteM2:0, wastePct:0, materialR:0, inkR:0, lamR:0, wasteR:0, cost:0, lengthMm:0, layout:'', error:'', empty:true };
+  if(!m) return { ...base, error: (W0>0||H0>0) ? 'Choose a material' : '' };
+  if(!(W0>0) || !(H0>0) || !(q>0)) return base;
+  const T = Math.max(0, sjNum(trimMm));
+  const W = W0 + 2*T, H = H0 + 2*T;
+  const U = sjUsable(m), rollW = sjNum(m.widthMm);
+  const gap = Math.max(0, sjNum(rates.gapMm)), ov = Math.max(0, sjNum(rates.overlapMm));
+  const maxLen = m.kind==='sheet' ? sjNum(m.lengthMm) : 0; // a roll is long enough; a sheet's short side caps the run
+  const mode = SJ_PANEL_MODES[m.panelMode] ? m.panelMode : 'overlap';
+  const netM2 = W0 * H0 * q / 1e6;
+  if(!(U>0) || !(rollW>0)) return { ...base, empty:false, netM2, error:'This material has no width — edit it under Materials' };
+  const opts = [];
+  const push = (r, label, panel) => { if(r) opts.push({ ...r, label, panel }); };
+  push(sjRun(W, H, q, U, gap, maxLen), 'straight', 0);
+  push(sjRun(H, W, q, U, gap, maxLen), 'rotated', 0);
+  const fitsWhole = opts.length > 0;
+  if(mode==='split' || (mode==='overlap' && !fitsWhole)){
+    [[W,H,'straight'],[H,W,'rotated']].forEach(([a,b,lab])=>{
+      if(a <= U) return;
+      const s = sjStrips(a, U, mode, ov); if(!s) return;
+      const r = sjRun(s.w, b, q * s.k, U, gap, maxLen);
+      push(r, lab + (mode==='split' ? ', split into ' + s.k + ' strips' : ', in ' + s.k + ' panels with ' + ov + ' mm overlap'), s.k);
+    });
+  }
+  if(!opts.length){
+    const lim = m.kind==='sheet' ? (sjNum(m.widthMm) + ' × ' + sjNum(m.lengthMm) + ' mm sheet') : (U + ' mm usable width');
+    return { ...base, empty:false, netM2, error: 'Too big for this material (' + lim + ')' + (mode==='none' ? ' — it cannot be split' : '') };
+  }
+  // Cheapest first; on a tie prefer one piece over panels, then straight.
+  opts.sort((x,y)=> (x.lengthMm - y.lengthMm) || (x.panel - y.panel) || (x.label==='straight' ? -1 : 1));
+  const best = opts[0];
+  const usedM2 = (rollW / 1000) * (best.lengthMm / 1000);
+  const price = sjNum(m.pricePerM2);
+  const lam = !!(line && line.lam) && m.kind!=='sheet';
+  const lamRate = lam ? sjNum(rates.lamPerM2) : 0;
+  const materialR = usedM2 * price;
+  const inkR = m.printed ? (W * H * q / 1e6) * sjNum(rates.inkPerM2) : 0;
+  const lamR = usedM2 * lamRate;
+  const wasteM2 = Math.max(0, usedM2 - netM2);
+  const wasteR = wasteM2 * (price + lamRate);
+  const lengthTxt = m.kind==='sheet'
+    ? ('≈ ' + (Math.round(best.lengthMm / Math.max(1, sjNum(m.lengthMm)) * 100) / 100) + ' sheet' + (best.lengthMm > sjNum(m.lengthMm) ? 's' : ''))
+    : ((Math.round(best.lengthMm / 10) / 100) + ' m of roll');
+  const layout = best.label.charAt(0).toUpperCase() + best.label.slice(1) + ' · ' + best.across + ' across · ' + best.rows + ' row' + (best.rows===1?'':'s') + ' · ' + lengthTxt + (T>0 ? ' · incl. ' + T + ' mm bleed per side' : '');
+  return { netM2, usedM2, wasteM2, wastePct: usedM2>0 ? wasteM2/usedM2 : 0, materialR, inkR, lamR, wasteR,
+           cost: materialR + inkR + lamR, lengthMm: best.lengthMm, layout, panels: best.panel, rotated: best.label.indexOf('rotated')===0, error:'', empty:false };
+}
+
+// Architectural film: installation hours from each section's surface.
+function sjFilmAutoHours(lines, rates){
+  return (Array.isArray(lines)?lines:[]).reduce((s,l)=>{
+    const net = sjNum(l.w) * sjNum(l.h) * Math.max(0, Math.round(sjNum(l.qty))) / 1e6;
+    const sf = SJ_SURFACES[l.surface] || SJ_SURFACES.flat;
+    return s + net * sjNum(rates[sf.rate]);
+  }, 0);
+}
+
+// Whole job. `matById(id)` returns the material for a line (or null).
+function sjComputeJob(lines, matById, rates, job){
+  job = job || {};
+  const rows = (Array.isArray(lines) ? lines : []).map(l => ({ line:l, m: matById(l.materialId), r: sjLayoutLine(l, matById(l.materialId), rates, job.trimMm) }));
+  const sum = k => rows.reduce((s,x)=>s + (x.r[k]||0), 0);
+  const netM2 = sum('netM2'), usedM2 = sum('usedM2'), wasteM2 = sum('wasteM2');
+  const materialR = sum('materialR'), inkR = sum('inkR'), lamR = sum('lamR'), wasteR = sum('wasteR');
+  const materials = materialR + inkR + lamR;
+  const hD = Math.max(0, sjNum(job.hrsDesign)), hP = Math.max(0, sjNum(job.hrsProduction)), hI = Math.max(0, sjNum(job.hrsInstall));
+  const designR = hD * rates.rateDesign, productionR = hP * rates.rateProduction, installR = hI * rates.rateInstall;
+  const hoursR = designR + productionR + installR;
+  const towerDays = Math.max(0, sjNum(job.towerDays)), cherryDays = Math.max(0, sjNum(job.cherryDays));
+  const towerR = towerDays * rates.towerDay;
+  const cherryR = cherryDays > 0 ? cherryDays * (rates.cherryDay + rates.harnessDay) + rates.cherryDelivery : 0;
+  const km = Math.max(0, sjNum(job.kmOneWay));
+  const callOutApplies = job.callOut !== false && (hI > 0 || km > 0);
+  const kmR = km * 2 * rates.kmRate;
+  const callOutR = callOutApplies ? rates.callOut : 0;
+  const travelR = kmR + callOutR;
+  const extrasR = Math.max(0, sjNum(job.extrasR)), boughtInR = Math.max(0, sjNum(job.boughtInR));
+  const cost = materials + hoursR + towerR + cherryR + travelR + extrasR + boughtInR;
+  const markupPct = (job.markupPct!==undefined && job.markupPct!==null && job.markupPct!=='' && isFinite(Number(job.markupPct))) ? Number(job.markupPct) : rates.markupPct;
+  const costPlus = cost * (1 + markupPct/100);
+  const minApplied = cost > 0 && rates.minOrder > 0 && costPlus < rates.minOrder;
+  const quoteExCents = sjCents(minApplied ? rates.minOrder : costPlus);
+  const vatCents = Math.round(quoteExCents * rates.vatPct / 100);
+  const quoteEx = quoteExCents/100, vat = vatCents/100, quoteInc = (quoteExCents + vatCents)/100;
+  let deposit;
+  if(typeof quoteDepositInfo === 'function'){ const d = quoteDepositInfo(null, quoteInc); deposit = { pct:d.pct, amount:d.amount, balance:d.balanceAmount }; }
+  else { const pct = quoteInc <= 5000 ? 100 : 80; const dc = Math.round((quoteExCents + vatCents) * pct / 100); deposit = { pct, amount: dc/100, balance: (quoteExCents + vatCents - dc)/100 }; }
+  const profit = quoteEx - cost;
+  const k = 1 + markupPct/100;
+  const factor = cost > 0 ? quoteEx / cost : 0; // markup and any minimum-order top-up, as one multiplier
+  return {
+    rows, netM2, usedM2, wasteM2, materialR, inkR, lamR, wasteR, materials,
+    wasteShareOfMaterials: materials > 0 ? wasteR / materials : 0,
+    designR, productionR, installR, hoursR, towerR, cherryR, kmR, callOutR, callOutApplies, travelR, extrasR, boughtInR,
+    cost, markupPct, costPlus, minApplied, quoteEx, vat, quoteInc, deposit, factor,
+    designFee: sjCents(designR * factor) / 100,
+    profit, marginPct: quoteEx > 0 ? profit / quoteEx * 100 : 0, perNetM2: netM2 > 0 ? quoteEx / netM2 : 0,
+    forgot: {
+      productionR, wasteR,
+      wastePlusProduction: wasteR + productionR,
+      shareOfCost: cost > 0 ? (wasteR + productionR) / cost : 0,
+      withMarkup: (wasteR + productionR) * k,
+      wasteWithMarkup: wasteR * k,
+    },
+    errors: rows.filter(x => x.r.error).length,
+  };
+}
+
+// Quote lines whose total is exactly `targetC` cents.
+//   mode 'spread'   — one quote line per piece; hours, access and travel are
+//                     spread over the pieces in proportion to their material cost
+//   mode 'separate' — pieces carry their material plus production (and design);
+//                     installation, access, travel, extras and bought-in items
+//                     become their own quote lines
+//   excludeDesign   — leave the design charge out (it goes into the quote's
+//                     Design & Setup fee instead, or the quote's fee covers it)
+// Markup and any minimum-order top-up are spread the same way.
+function sjQuoteLines(res, mode, excludeDesign, targetC){
+  const pieces = res.rows.filter(x => !x.r.empty && !x.r.error && x.m);
+  const groups = [];
+  const pieceDesc = x => {
+    const l = x.line, m = x.m;
+    const what = String(l.desc||'').trim() || m.clientDesc || m.name;
+    const mat = m.clientDesc || m.name;
+    const size = sjNum(l.w) + ' × ' + sjNum(l.h) + ' mm' + (Math.round(sjNum(l.qty)) > 1 ? ' × ' + Math.round(sjNum(l.qty)) : '');
+    return what + (mat && mat!==what ? ' — ' + mat : '') + ' — ' + size + (l.lam && m.kind!=='sheet' ? ' — laminated' : '');
+  };
+  const design = excludeDesign ? 0 : res.designR;
+  const shared = mode==='separate' ? (design + res.productionR) : (res.cost - res.materials - res.designR + design);
+  const totalDirect = pieces.reduce((s,x)=>s + x.r.cost, 0);
+  pieces.forEach(x => {
+    const share = totalDirect > 0 ? x.r.cost / totalDirect : 1 / pieces.length;
+    groups.push({ desc: pieceDesc(x), base: x.r.cost + shared * share });
+  });
+  if(mode==='separate' || !pieces.length){
+    const add = (desc, v) => { if(v > 0.0001) groups.push({ desc, base: v }); };
+    if(!pieces.length){ add('Design & artwork', design); add('Production', res.productionR); }
+    add('Installation', res.installR);
+    add('Access equipment (scaffold tower / cherry picker)', res.towerR + res.cherryR);
+    add('Travel & call-out', res.travelR);
+    add('Fixings, eyelets & extras', res.extrasR);
+    add('Bought-in items (lightbox, LEDs, electrician)', res.boughtInR);
+  }
+  const totalBase = groups.reduce((s,g)=>s + g.base, 0);
+  if(!groups.length || !(totalBase > 0) || !(targetC > 0)) return [];
+  let used = 0;
+  const cents = groups.map(g => { const c = Math.floor(g.base / totalBase * targetC); used += c; return c; });
+  // Hand the leftover cents to the largest groups, one each.
+  const order = groups.map((g,i)=>i).sort((a,b)=>groups[b].base - groups[a].base);
+  for(let i=0; used < targetC; i = (i+1) % order.length){ cents[order[i]]++; used++; }
+  return groups.map((g,i)=>({ desc: g.desc, qty:1, unit:'item', unitCost: cents[i]/100 }));
+}
+// Both versions of the quote lines for a saved estimate.
+function sjQuotePlan(res, mode){
+  const totalC = sjCents(res.quoteEx), feeC = Math.min(totalC, sjCents(res.designFee));
+  return {
+    items: sjQuoteLines(res, mode, false, totalC),
+    itemsNoDesign: sjQuoteLines(res, mode, true, totalC - feeC),
+    designFee: feeC / 100,
+  };
+}
+
+// Same piece on every eligible material: cheapest first.
+function sjCompareRolls(line, materials, rates, trimMm, opts){
+  opts = opts || {};
+  const cur = opts.current || null;
+  const pool = (Array.isArray(materials)?materials:[]).filter(m => !opts.sameType || !cur || String(m.type||'')===String(cur.type||''));
+  const rows = pool.map(m => ({ m, r: sjLayoutLine({ ...line, lam: !!line.lam }, m, rates, trimMm) }));
+  const ok = rows.filter(x => !x.r.error && !x.r.empty).sort((a,b)=>(a.r.cost - b.r.cost) || (a.r.wasteM2 - b.r.wasteM2));
+  const bad = rows.filter(x => x.r.error);
+  return { ok, bad, cheapestId: ok.length ? ok[0].m.id : null };
+}
+
+function sjMaterialCsvFields(){ return {
+  id:        { label:'ID',            aliases:['id','iddonotedit','materialid'] },
+  name:      { label:'Name',          aliases:['name','material','materialname','description'] },
+  type:      { label:'Type',          aliases:['type','materialtype','category','group'] },
+  kind:      { label:'Kind',          aliases:['kind','kindrollsheet','rollorsheet','form','format'] },
+  widthMm:   { label:'Width mm',      aliases:['widthmm','width','rollwidth','rollwidthmm','sheetwidth','sheetwidthmm','rollorsheetwidthmm'], number:true },
+  usableMm:  { label:'Usable width mm', aliases:['usablewidthmm','usablewidth','usablemm','usable','printablewidth','printablewidthmm'], number:true },
+  lengthMm:  { label:'Max length mm', aliases:['maxlengthmm','maxlength','lengthmm','length','rolllength','rolllengthmm','sheetlength','sheetlengthmm'], number:true },
+  pricePerM2:{ label:'Price per m2',  aliases:['pricepermm2','pricem2','priceperm2','priceperm2exvat','pricepersqm','costperm2','costperm2exvat','rm2','priceperm2r'], number:true },
+  priceUnit: { label:'Price per roll or sheet', aliases:['priceperrollorsheet','priceperrollorsheetexvat','priceperroll','pricepersheet','rollprice','sheetprice','priceperrollexvat','pricepersheetexvat'], number:true },
+  printed:   { label:'Printed',       aliases:['printed','printedyesno','print','inkused'] },
+  laminate:  { label:'Laminate',      aliases:['laminate','laminateyesno','laminated','lam'] },
+  panelMode: { label:'Panels',        aliases:['panels','panelmode','cangoinpanels','canbesplit','split'] },
+  clientDesc:{ label:'Client description', aliases:['clientdescription','descriptionfortheclient','quotedescription','clientdesc'] },
+  properties:{ label:'Properties',    aliases:['properties','materialproperties','notes','specs','specification','about'] },
+  supplier:  { label:'Supplier',      aliases:['supplier','source','vendor'] },
+  code:      { label:'Code',          aliases:['code','sku','productcode','itemcode'] },
+}; }
+function sjMaterialCsvHeader(){ return ['Name','Type','Kind (roll/sheet)','Width mm','Usable width mm','Max length mm','Price per m2 (ex VAT)','Price per roll or sheet (ex VAT)','Printed (yes/no)','Laminate (yes/no)','Panels (overlap/split/none)','Client description','Properties','Supplier','Code','ID (do not edit)']; }
+function sjYesNo(v){ const t=String(v||'').trim().toLowerCase(); if(/^(y|yes|true|1|ja|x)$/.test(t)) return true; if(/^(n|no|false|0|nee|-)$/.test(t)) return false; return null; }
+function sjPanelModeFrom(v){
+  const t=String(v||'').trim().toLowerCase();
+  if(!t) return null;
+  if(/no.?overlap|split|letter/.test(t)) return 'split';
+  if(/overlap|panel|yes/.test(t)) return 'overlap';
+  if(/^(no|none|never|n)$/.test(t)) return 'none';
+  return undefined;
+}
+function sjMaterialExportCsv(materials){
+  const rows = (materials||[]).slice().sort((a,b)=>String(a.type||'').localeCompare(String(b.type||''))||String(a.name||'').localeCompare(String(b.name||''))).map(m=>[
+    m.name||'', m.type||'', m.kind==='sheet'?'sheet':'roll', m.widthMm||'', m.kind==='sheet'?'':(m.usableMm||''), m.lengthMm||'',
+    m.pricePerM2!==undefined&&m.pricePerM2!==''?Math.round(Number(m.pricePerM2)*10000)/10000:'', '', m.printed?'yes':'no', m.laminate?'yes':'no', m.panelMode||'overlap',
+    m.clientDesc||'', m.properties||'', m.supplier||'', m.code||'', m.id||'' ]);
+  return sgrCsvStringify([sjMaterialCsvHeader(), ...rows]);
+}
+function sjTemplateCsv(){
+  return sgrCsvStringify([sjMaterialCsvHeader(),
+    ['Cut vinyl intermediate 1260','Cut vinyl','roll',1260,1230,50000,65,'','no','no','split','Cut vinyl lettering (5-6 years outdoors)','Intermediate calendered vinyl, 5-6 years outdoors. Flat surfaces; lettering and logos.','Your supplier','',''],
+    ['ACM 3 mm sheet 2440 x 1220','Board / sheet','sheet',2440,'',1220,'',774,'no','no','none','Aluminium composite panel 3 mm','Rigid, weatherproof aluminium composite. Shop fascias and signboards.','Your supplier','',''],
+  ]);
+}
+// Text → { rows:[{rowNum, status:'new'|'update'|'unchanged'|'error', errors, warnings, rec, targetId}], fileErrors }
+function sjPlanMaterialImport(text, current){
+  const F = sjMaterialCsvFields();
+  const out = { rows:[], fileErrors:[], ignored:[] };
+  const parsed = sgrCsvParse(text);
+  if(!parsed.rows.length){ out.fileErrors.push('The file is empty.'); return out; }
+  const header = parsed.rows[0].map(h=>String(h).trim());
+  const map = {};
+  header.forEach((h,idx)=>{
+    const key = h.toLowerCase().replace(/[^a-z0-9]/g,'');
+    const f = Object.keys(F).find(k=>F[k].aliases.indexOf(key)!==-1);
+    if(!f){ if(h) out.ignored.push(h); return; }
+    if(map[f]!==undefined){ out.fileErrors.push('Two columns are both read as '+F[f].label+': "'+header[map[f]]+'" and "'+h+'". Remove one.'); return; }
+    map[f]=idx;
+  });
+  if(map.name===undefined && map.id===undefined){ out.fileErrors.push('No Name column found. The first row must be the header row — download the template to see it.'); return out; }
+  if(out.fileErrors.length) return out;
+  const cur = Array.isArray(current) ? current : [];
+  const norm = v => String(v||'').trim().toLowerCase();
+  const claimed = new Map();
+  for(let r=1; r<parsed.rows.length; r++){
+    const cells = parsed.rows[r];
+    const row = { rowNum:r+1, errors:[], warnings:[], rec:{} };
+    const raw = {};
+    Object.keys(map).forEach(f=>{ raw[f] = String(cells[map[f]]===undefined?'':cells[map[f]]).trim(); });
+    Object.keys(map).forEach(f=>{
+      const v = raw[f]; if(v==='') return;
+      if(F[f].number){
+        const n = sgrParseImportNumber(v, parsed.delimiter);
+        if(n.error) row.errors.push(F[f].label+' '+n.error);
+        else if(n.value<0) row.errors.push(F[f].label+' cannot be negative');
+        else row.rec[f]=n.value;
+      } else if(f==='printed' || f==='laminate'){
+        const b = sjYesNo(v); if(b===null) row.errors.push(F[f].label+' must be yes or no ("'+v+'")'); else row.rec[f]=b;
+      } else if(f==='kind'){
+        const t = v.toLowerCase();
+        if(/sheet|board|panel|plate/.test(t)) row.rec.kind='sheet'; else if(/roll|vinyl|film|banner/.test(t)) row.rec.kind='roll'; else row.errors.push('Kind must be roll or sheet ("'+v+'")');
+      } else if(f==='panelMode'){
+        const pm = sjPanelModeFrom(v); if(pm===undefined) row.errors.push('Panels must be overlap, split or none ("'+v+'")'); else if(pm) row.rec.panelMode=pm;
+      } else if(f==='id'){ row.rec.id = v.replace(/^#/,''); }
+      else row.rec[f] = v.slice(0, f==='properties'?600:200);
+    });
+    // Match: ID, then Code (unique), then Name.
+    let target = null;
+    if(row.rec.id) target = cur.find(m=>String(m.id)===String(row.rec.id)) || null;
+    if(!target && row.rec.code){ const hits = cur.filter(m=>norm(m.code)===norm(row.rec.code)); if(hits.length===1) target=hits[0]; else if(hits.length>1) row.errors.push('Code "'+row.rec.code+'" belongs to more than one material'); }
+    if(!target && row.rec.name){ const hits = cur.filter(m=>norm(m.name)===norm(row.rec.name)); if(hits.length===1) target=hits[0]; else if(hits.length>1) row.errors.push('More than one material is called "'+row.rec.name+'"'); }
+    if(row.rec.id && !target) row.warnings.push('ID not found — added as a new material');
+    const merged = { ...(target||{}) };
+    ['name','type','kind','widthMm','usableMm','lengthMm','pricePerM2','printed','laminate','panelMode','clientDesc','properties','supplier','code'].forEach(f=>{ if(row.rec[f]!==undefined) merged[f]=row.rec[f]; });
+    if(!target){
+      if(!merged.kind) merged.kind = 'roll';
+      if(merged.printed===undefined) merged.printed=false;
+      if(merged.laminate===undefined) merged.laminate=false;
+      if(!merged.panelMode) merged.panelMode = merged.kind==='sheet' ? 'none' : (merged.printed ? 'overlap' : 'split');
+      if(merged.kind==='roll' && !(merged.lengthMm>0)) merged.lengthMm = 50000;
+      if(merged.kind==='roll' && !(merged.usableMm>0) && merged.widthMm>0) merged.usableMm = merged.widthMm;
+    }
+    if(row.rec.priceUnit!==undefined && row.rec.pricePerM2===undefined){
+      const area = sjNum(merged.widthMm) * sjNum(merged.lengthMm) / 1e6;
+      if(area>0) merged.pricePerM2 = Math.round(row.rec.priceUnit / area * 10000)/10000; else row.errors.push('Price per roll/sheet needs Width and Max length to work out the price per m²');
+    }
+    if(!String(merged.name||'').trim()) row.errors.push('Name is required');
+    if(!(sjNum(merged.widthMm)>0)) row.errors.push('Width mm is required');
+    if(merged.kind==='sheet' && !(sjNum(merged.lengthMm)>0)) row.errors.push('A sheet needs its Max length mm (the short side)');
+    if(merged.kind==='roll' && sjNum(merged.usableMm) > sjNum(merged.widthMm)) row.errors.push('Usable width cannot be wider than the roll');
+    if(merged.pricePerM2===undefined || merged.pricePerM2==='') row.warnings.push('No price — it will cost R 0 until you add one');
+    const key = target ? 'id:'+target.id : 'name:'+norm(merged.name);
+    if(!row.errors.length && claimed.has(key)) row.errors.push('Same material as row '+claimed.get(key)+' in this file');
+    if(!row.errors.length) claimed.set(key, row.rowNum);
+    row.targetId = target ? target.id : null;
+    row.material = merged;
+    if(row.errors.length) row.status='error';
+    else if(!target) row.status='new';
+    else {
+      const same = ['name','type','kind','widthMm','usableMm','lengthMm','pricePerM2','printed','laminate','panelMode','clientDesc','properties','supplier','code'].every(f=>String(target[f]===undefined?'':target[f])===String(merged[f]===undefined?'':merged[f]));
+      row.status = same ? 'unchanged' : 'update';
+    }
+    out.rows.push(row);
+  }
+  if(!out.rows.length) out.fileErrors.push('The file has a header row but no data rows.');
+  return out;
+}
+function sjNewMaterialId(){ return 'sjm-'+Date.now().toString(36)+'-'+Math.random().toString(36).slice(2,7); }
+function sjApplyMaterialImport(plan, current){
+  const now = new Date().toISOString();
+  let list = Array.isArray(current) ? current.slice() : [];
+  let added=0, updated=0;
+  plan.rows.forEach(r=>{
+    if(r.status==='new'){ list.push({ ...r.material, id: sjNewMaterialId(), createdAt:now, updatedAt:now }); added++; }
+    else if(r.status==='update'){ list = list.map(m=>String(m.id)===String(r.targetId) ? { ...r.material, id:m.id, example:false, updatedAt:now } : m); updated++; }
+  });
+  return { list, added, updated };
+}
+
+// ── Vehicle wrap presets ────────────────────────────────────────────────────
+// STARTING presets (mm, hours). Every figure can be changed in the calculator
+// and saved as that vehicle's own default ("Save as default"), which the
+// "from" price list then uses. panels: [name, width, height, qty, packages]
+// where packages holds h = half wrap, f = full wrap, c = colour change.
+// letters: lettering areas [name, width, height, qty].
+// hours: [design, production, installation] per package.
+const SJ_VEHICLE_PACKAGES = [
+  { id:'lettering', label:'Lettering (letters + logo)', short:'Lettering',     trimMm:0,  matHint:'cut vinyl' },
+  { id:'half',      label:'Half wrap (printed)',        short:'Half wrap',     trimMm:50, matHint:'printed wrap film' },
+  { id:'full',      label:'Full wrap (printed)',        short:'Full wrap',     trimMm:50, matHint:'printed wrap film' },
+  { id:'colour',    label:'Colour change wrap',         short:'Colour change', trimMm:50, matHint:'colour change film' },
+];
+const SJ_VEHICLES = [
+  { id:'car', label:'Car (hatchback or sedan)',
+    panels:[['Bonnet',1600,1300,1,'fc'],['Roof',1500,1900,1,'fc'],['Boot / tailgate',1500,900,1,'hfc'],['Side — full length (doors + fenders)',4400,1100,2,'fc'],['Side — rear half',2200,1100,2,'h'],['Front bumper',1900,600,1,'fc'],['Rear bumper',1900,600,1,'hfc'],['Mirrors & pillars',1200,400,1,'fc']],
+    letters:[['Doors — name & phone',1400,350,2],['Rear — website / phone',1000,250,1]],
+    hours:{ lettering:[1,1,1.5], half:[2,2,6], full:[3,3,14], colour:[0,1,18] } },
+  { id:'bakkie', label:'Bakkie double cab',
+    panels:[['Bonnet',1700,1400,1,'fc'],['Roof',1500,1500,1,'fc'],['Tailgate',1600,600,1,'hfc'],['Side — full length (doors + load bin)',5300,1000,2,'fc'],['Side — rear half',2600,1000,2,'h'],['Front bumper',2000,600,1,'fc'],['Rear bumper',1900,400,1,'hfc'],['Mirrors & pillars',1200,400,1,'fc']],
+    letters:[['Doors — name & phone',1500,400,2],['Tailgate — website / phone',1400,300,1]],
+    hours:{ lettering:[1,1,2], half:[2,2.5,7], full:[3,3.5,16], colour:[0,1,20] } },
+  { id:'van-small', label:'Small panel van (Caddy type)',
+    panels:[['Bonnet',1500,1100,1,'fc'],['Roof',1700,3000,1,'fc'],['Rear doors',1500,1300,1,'hfc'],['Side — full length',4500,1400,2,'fc'],['Side — rear half',2300,1400,2,'h'],['Front bumper',1900,600,1,'fc'],['Rear bumper',1900,400,1,'hfc'],['Mirrors & pillars',1200,400,1,'fc']],
+    letters:[['Sides — name, services & phone',2000,500,2],['Rear doors — phone / website',1200,400,1]],
+    hours:{ lettering:[1,1.5,2], half:[2,3,8], full:[3,4,18], colour:[0,1.5,22] } },
+  { id:'van-medium', label:'Medium panel van (L2H2)',
+    panels:[['Bonnet',1700,800,1,'fc'],['Roof',1900,3600,1,'fc'],['Rear doors',1700,1700,1,'hfc'],['Side — full length',5400,1800,2,'fc'],['Side — rear half',2700,1800,2,'h'],['Front bumper',2100,600,1,'fc'],['Rear bumper',2000,400,1,'hfc'],['Mirrors & pillars',1200,400,1,'fc']],
+    letters:[['Sides — name, services & phone',2500,600,2],['Rear doors — phone / website',1400,500,1]],
+    hours:{ lettering:[1,2,2.5], half:[2.5,4,10], full:[3.5,5,22], colour:[0,2,26] } },
+  { id:'van-large', label:'Large panel van (L3H2)',
+    panels:[['Bonnet',1700,800,1,'fc'],['Roof',1900,4300,1,'fc'],['Rear doors',1700,1800,1,'hfc'],['Side — full length',6200,1900,2,'fc'],['Side — rear half',3100,1900,2,'h'],['Front bumper',2100,600,1,'fc'],['Rear bumper',2000,400,1,'hfc'],['Mirrors & pillars',1200,400,1,'fc']],
+    letters:[['Sides — name, services & phone',3000,650,2],['Rear doors — phone / website',1400,500,1]],
+    hours:{ lettering:[1,2,3], half:[3,4.5,12], full:[4,6,26], colour:[0,2.5,30] } },
+  { id:'truck', label:'Truck up to 8 t (box body)',
+    panels:[['Box — side',6000,2400,2,'hfc'],['Box — rear doors',2400,2400,1,'fc'],['Box — front',2400,800,1,'fc'],['Cab — front & grille',2300,1000,1,'fc'],['Cab — doors',1000,1300,2,'fc'],['Cab — roof / deflector',2300,800,1,'fc']],
+    letters:[['Box sides — name, services & phone',4000,800,2],['Cab doors — name & phone',1000,400,2],['Box rear — phone / website',1800,500,1]],
+    hours:{ lettering:[1.5,2.5,4], half:[3,5,12], full:[4,7,24], colour:[0,3,28] } },
+  { id:'trailer', label:'Enclosed trailer',
+    panels:[['Side',3600,1800,2,'hfc'],['Front',1800,1800,1,'fc'],['Rear',1800,1800,1,'fc']],
+    letters:[['Sides — name & phone',2500,600,2],['Rear — website / phone',1200,400,1]],
+    hours:{ lettering:[1,1.5,2], half:[2,3,6], full:[3,4,10], colour:[0,1.5,12] } },
+];
+function sjVehicleSettingsFrom(calcSettings){
+  const rec = Array.isArray(calcSettings) ? calcSettings.find(x=>x && x.id===SJ_VEHICLE_SETTINGS_ID) : null;
+  return { id:SJ_VEHICLE_SETTINGS_ID, pkgMaterials:{}, overrides:{}, ...(rec||{}) };
+}
+// The preset (or the saved default) for one vehicle × package.
+function sjVehiclePreset(vehicleId, pkg, vs){
+  const v = SJ_VEHICLES.find(x=>x.id===vehicleId) || SJ_VEHICLES[0];
+  const p = SJ_VEHICLE_PACKAGES.find(x=>x.id===pkg) || SJ_VEHICLE_PACKAGES[0];
+  const ov = vs && vs.overrides && vs.overrides[v.id] && vs.overrides[v.id][p.id];
+  if(ov && Array.isArray(ov.lines) && ov.lines.length) return { vehicle:v, pkg:p, lines: ov.lines.map(l=>({ ...l })), hours: { ...ov.hours }, trimMm: ov.trimMm!==undefined ? ov.trimMm : p.trimMm, isOverride:true };
+  const flag = { half:'h', full:'f', colour:'c' }[p.id];
+  const src = p.id==='lettering' ? v.letters.map(([n,w,h,q])=>[n,w,h,q]) : v.panels.filter(x=>x[4].indexOf(flag)!==-1);
+  const hrs = v.hours[p.id] || [0,0,0];
+  return { vehicle:v, pkg:p, lines: src.map(([n,w,h,q])=>({ desc:n, w:String(w), h:String(h), qty:String(q) })), hours:{ design:hrs[0], production:hrs[1], install:hrs[2] }, trimMm:p.trimMm, isOverride:false };
+}
+// Which price-book material a package uses: the one chosen for it, else the best guess.
+function sjVehicleMaterialFor(pkg, vs, materials){
+  const list = Array.isArray(materials) ? materials : [];
+  const chosen = vs && vs.pkgMaterials && vs.pkgMaterials[pkg];
+  if(chosen && list.some(m=>String(m.id)===String(chosen))) return String(chosen);
+  const t = m => (String(m.type||'')+' '+String(m.name||'')).toLowerCase();
+  const pick = pkg==='lettering' ? list.find(m=>/cut/.test(t(m)) && !m.printed && m.kind!=='sheet') || list.find(m=>!m.printed && m.kind!=='sheet' && /vinyl/.test(t(m)))
+    : pkg==='colour' ? list.find(m=>/colou?r/.test(t(m)) && /wrap/.test(t(m))) || list.find(m=>/wrap/.test(t(m)) && !m.printed)
+    : list.find(m=>/wrap/.test(t(m)) && m.printed) || list.find(m=>m.printed && m.kind!=='sheet');
+  return pick ? String(pick.id) : '';
+}
+function sjVehicleJob(vehicleId, pkg, vs, materials){
+  const pr = sjVehiclePreset(vehicleId, pkg, vs);
+  const matId = sjVehicleMaterialFor(pkg, vs, materials);
+  const m = (materials||[]).find(x=>String(x.id)===matId);
+  const lam = !!(m && m.laminate && m.kind!=='sheet');
+  return {
+    preset: pr, materialId: matId,
+    lines: pr.lines.map((l,i)=>({ id:'sjl-v'+i+'-'+Math.random().toString(36).slice(2,6), desc:l.desc, materialId: l.materialId && (materials||[]).some(x=>String(x.id)===String(l.materialId)) ? String(l.materialId) : matId, w:String(l.w), h:String(l.h), qty:String(l.qty||1), lam: l.lam!==undefined ? !!l.lam : lam, surface:'flat' })),
+    job: { hrsDesign:String(pr.hours.design||0), hrsProduction:String(pr.hours.production||0), hrsInstall:String(pr.hours.install||0), trimMm:String(pr.trimMm||0), callOut:false },
+  };
+}
+// "From" price list: every vehicle × package with the current rates, rounded UP to R50.
+function sjVehiclePriceMatrix(materials, rates, vs){
+  const list = Array.isArray(materials) ? materials : [];
+  const byId = id => list.find(m=>String(m.id)===String(id)) || null;
+  const missing = {};
+  const rows = SJ_VEHICLES.map(v=>{
+    const cells = {};
+    SJ_VEHICLE_PACKAGES.forEach(p=>{
+      const vj = sjVehicleJob(v.id, p.id, vs, list);
+      if(!vj.materialId){ missing[p.id]=true; cells[p.id] = { error:'Choose a material' }; return; }
+      const res = sjComputeJob(vj.lines, byId, rates, { ...sjBlankJobBase(), ...vj.job, markupPct:'' });
+      if(res.errors){ cells[p.id] = { error: (res.rows.find(x=>x.r.error)||{r:{}}).r.error || 'Check sizes' }; return; }
+      cells[p.id] = { exVat: res.quoteEx, incVat: res.quoteInc, rounded: sjRoundUp50(res.quoteEx), roundedInc: sjRoundUp50(res.quoteInc), cost: res.cost, netM2: res.netM2, usedM2: res.usedM2, isOverride: vj.preset.isOverride, minApplied: res.minApplied };
+    });
+    return { vehicle:v, cells };
+  });
+  return { rows, missing };
+}
+function sjBlankJobBase(){ return { hrsDesign:'', hrsProduction:'', hrsInstall:'', towerDays:'', cherryDays:'', kmOneWay:'', extrasR:'', boughtInR:'', callOut:true, markupPct:'', trimMm:'' }; }
+
+// ── Concurrent edits to the price book / rates ─────────────────────────────
+// Three-way, per-record (then per-field) merge of a list of records with ids.
+//   local  — this browser's list   remote — the server's list right now
+//   known  — what this browser last loaded / saved (common ancestor)
+// Only-they-changed → theirs; only-we-changed → ours; both changed → per field;
+// the same field changed to different values on both sides → ours, REPORTED.
+// A record removed on one side and edited on the other is KEPT and reported.
+function sj3WayMerge(local, remote, known, implicitBase){
+  local = Array.isArray(local) ? local : []; remote = Array.isArray(remote) ? remote : []; known = Array.isArray(known) ? known : [];
+  const key = x => String(x && x.id);
+  const same = (a,b) => JSON.stringify(a===undefined?null:a) === JSON.stringify(b===undefined?null:b);
+  const isObj = v => v && typeof v==='object' && !Array.isArray(v);
+  const R = new Map(remote.map(x=>[key(x),x])), K = new Map(known.map(x=>[key(x),x])), L = new Set(local.map(key));
+  const out = [], conflicts = [];
+  // Field-by-field (one level deeper for settings objects such as vehicle defaults).
+  const mergeFields = (l, r, k, clash, theirs, prefix) => {
+    const m = {};
+    new Set([...Object.keys(k||{}), ...Object.keys(l||{}), ...Object.keys(r||{})]).forEach(f=>{
+      const lv=l?l[f]:undefined, rv=r?r[f]:undefined, kv=k?k[f]:undefined;
+      if(same(lv,kv)){ if(rv!==undefined) m[f]=rv; return; }
+      if(same(rv,kv) || same(lv,rv)){ if(lv!==undefined) m[f]=lv; return; }
+      if(!prefix && isObj(lv) && isObj(rv) && (kv===undefined || isObj(kv))){ m[f] = mergeFields(lv, rv, kv||{}, clash, theirs, f+'.'); return; }
+      if(lv!==undefined) m[f]=lv;
+      if(f!=='updatedAt'){ clash.push(prefix ? prefix.slice(0,-1) : f); theirs[prefix ? prefix.slice(0,-1) : f] = prefix ? (r) : rv; }
+    });
+    return m;
+  };
+  local.forEach(l=>{
+    const id = key(l), kk = K.get(id), r = R.get(id);
+    if(!r){
+      if(kk && same(l,kk)) return;                       // removed elsewhere, untouched here → stays removed
+      if(kk) conflicts.push({ id, name: l.name || id, fields: [], kind:'kept-after-remove' });
+      out.push(l); return;                               // new here (or edited here after removal elsewhere → kept)
+    }
+    // No common ancestor (both created it, e.g. My rates saved for the first time on two screens):
+    // compare against the defaults the record started from, when the section has them.
+    const k = kk || (implicitBase ? implicitBase(id) : null);
+    if(!k){ out.push(same(l,r) ? r : l); if(!same(l,r)) conflicts.push({ id, name: l.name || r.name || id, fields: [], kind:'kept-both-new' }); return; }
+    if(same(l,k)){ out.push(r); return; }              // only they changed
+    if(same(r,k) || same(l,r)){ out.push(l); return; } // only we changed
+    const clash = [], theirs = {};
+    out.push(mergeFields(l, r, k, clash, theirs, ''));
+    const uniq = [...new Set(clash)];
+    if(uniq.length) conflicts.push({ id, name: l.name || r.name || id, fields: uniq, theirs, kind:'same-field' });
+  });
+  remote.forEach(r=>{
+    const id = key(r);
+    if(L.has(id)) return;
+    if(!K.has(id)){ out.push(r); return; }               // added elsewhere
+    if(!same(r, K.get(id))){ out.push(r); conflicts.push({ id, name: r.name || id, fields: [], kind:'kept-edited-elsewhere' }); } // removed here, edited there → kept
+  });
+  return { list: out, conflicts };
+}
+// What a calcSettings record looks like before anyone saved it (merge ancestor).
+function sjSettingsImplicitBase(id){
+  if(id===SJ_SETTINGS_ID) return { id, ...SJ_DEFAULT_RATES };
+  if(id===SJ_VEHICLE_SETTINGS_ID) return { id, pkgMaterials:{}, overrides:{} };
+  return null;
+}
+
+// SJ-ENGINE-END
+
+const SJ_EXAMPLE_MATERIALS = [
+  { name:'Cut vinyl intermediate 1260', type:'Cut vinyl', kind:'roll', widthMm:1260, usableMm:1230, lengthMm:50000, pricePerM2:65,  printed:false, laminate:false, panelMode:'split',   clientDesc:'Cut vinyl lettering (5–6 years outdoors)', properties:'Intermediate calendered vinyl, about 5–6 years outdoors. Flat or gently curved surfaces — lettering, logos, shorter-term signage.' },
+  { name:'Cut vinyl cast 1260',         type:'Cut vinyl', kind:'roll', widthMm:1260, usableMm:1230, lengthMm:50000, pricePerM2:160, printed:false, laminate:false, panelMode:'split',   clientDesc:'Cast vinyl lettering (7+ years outdoors)', properties:'Thin, conformable cast vinyl, 7+ years outdoors. Vehicles, rivets and curves; long-life lettering.' },
+  { name:'Print vinyl polymeric 1370',  type:'Print vinyl', kind:'roll', widthMm:1370, usableMm:1340, lengthMm:50000, pricePerM2:55,  printed:true,  laminate:true,  panelMode:'overlap', clientDesc:'Printed vinyl', properties:'Polymeric calendered print vinyl, about 5–7 years when laminated. Flat panels, signboards, van doors.' },
+  { name:'Wrap print film cast 1370',   type:'Wrap film', kind:'roll', widthMm:1370, usableMm:1340, lengthMm:50000, pricePerM2:230, printed:true,  laminate:true,  panelMode:'overlap', clientDesc:'Printed wrap film (cast)', properties:'Cast wrap film with air-release adhesive. Full and half wraps over curves and recesses — laminate with a cast laminate.' },
+  { name:'Colour change wrap cast 1520',type:'Wrap film', kind:'roll', widthMm:1520, usableMm:1500, lengthMm:25000, pricePerM2:420, printed:false, laminate:false, panelMode:'overlap', clientDesc:'Colour change wrap film', properties:'Pre-coloured cast film — no print or laminate needed. Full colour-change wraps.' },
+  { name:'Frontlit banner 510 g 1600',  type:'Banner', kind:'roll', widthMm:1600, usableMm:1560, lengthMm:50000, pricePerM2:28,  printed:true,  laminate:false, panelMode:'overlap', clientDesc:'PVC banner, hemmed with eyelets', properties:'Frontlit PVC banner, 510 g/m². Fences, buildings and events; hem and eyelet.' },
+  { name:'Mesh banner 1600',            type:'Banner', kind:'roll', widthMm:1600, usableMm:1560, lengthMm:50000, pricePerM2:38,  printed:true,  laminate:false, panelMode:'overlap', clientDesc:'Mesh banner (lets the wind through)', properties:'Perforated PVC mesh for windy sites and scaffolding — the wind passes through.' },
+  { name:'ACM 3 mm sheet 2440 × 1220',  type:'Board / sheet', kind:'sheet', widthMm:2440, usableMm:'', lengthMm:1220, pricePerM2:260, printed:false, laminate:false, panelMode:'none', clientDesc:'Aluminium composite panel 3 mm', properties:'Rigid, weatherproof aluminium composite, 3 mm. Shop fascias and signboards; CNC routed.' },
+  { name:'Frosted etch vinyl 1260',     type:'Window film', kind:'roll', widthMm:1260, usableMm:1230, lengthMm:50000, pricePerM2:120, printed:false, laminate:false, panelMode:'split',   clientDesc:'Frosted glass film', properties:'Etched-glass look for windows and glass doors — privacy bands and manifestation strips.' },
+  { name:'One-way vision 1370',         type:'Window film', kind:'roll', widthMm:1370, usableMm:1340, lengthMm:50000, pricePerM2:85,  printed:true,  laminate:false, panelMode:'overlap', clientDesc:'One-way vision window film', properties:'Perforated print film: graphic outside, see-through from inside. Shop and vehicle windows.' },
+  { name:'Magnetic sheet 0.85 mm 610',  type:'Magnetic', kind:'roll', widthMm:610, usableMm:590, lengthMm:10000, pricePerM2:260, printed:true,  laminate:false, panelMode:'none',    clientDesc:'Magnetic sign', properties:'Flexible 0.85 mm magnetic sheet for removable vehicle door signs. Print and laminate, or apply cut vinyl.' },
+];
+
+const SJ_RATE_GROUPS = [
+  { title:'VAT', fields:[ {k:'vatPct', label:'VAT rate', unit:'%', hint:'15% standard rate. Not VAT-registered? Set 0.'} ] },
+  { title:'Cost per hour (without profit)', note:'What an hour costs you — wages, overheads, vehicle. Your markup goes on top.', fields:[
+    {k:'rateDesign', label:'Design & artwork', unit:'R/h'},
+    {k:'rateProduction', label:'Production (print, plot, weed, tape, laminate)', unit:'R/h'},
+    {k:'rateInstall', label:'Installation, per fitter', unit:'R/h'} ] },
+  { title:'Ink, laminate & layout', fields:[
+    {k:'inkPerM2', label:'Ink & printer wear per printed m²', unit:'R/m²', hint:'Charged on the printed area.'},
+    {k:'lamPerM2', label:'Laminate per m²', unit:'R/m²', hint:'Charged on the used area of the roll.'},
+    {k:'gapMm', label:'Gap between pieces', unit:'mm', hint:'Cutting, weeding or routing margin.'},
+    {k:'overlapMm', label:'Overlap when a print goes up in panels', unit:'mm'} ] },
+  { title:'Access & travel', fields:[
+    {k:'towerDay', label:'Scaffold tower hire per day', unit:'R'},
+    {k:'cherryDay', label:'Cherry picker hire per day', unit:'R'},
+    {k:'harnessDay', label:'Harness & lanyard per day', unit:'R', hint:'Added for every cherry-picker day.'},
+    {k:'cherryDelivery', label:'Cherry picker delivery & collection', unit:'R', hint:'Once per job.'},
+    {k:'kmRate', label:'Bakkie / van running cost per km', unit:'R/km', hint:'Charged both ways.'},
+    {k:'callOut', label:'Call-out fee per installation', unit:'R'} ] },
+  { title:'Architectural film — fitting time', note:'Hours per m² of film, used for the automatic installation hours.', fields:[
+    {k:'filmHrsFlat', label:'Flat glass / walls', unit:'h/m²'},
+    {k:'filmHrsCurved', label:'Curved surfaces', unit:'h/m²'},
+    {k:'filmHrsContour', label:'Contour / recessed (frames, mullions)', unit:'h/m²'} ] },
+  { title:'Your price', fields:[
+    {k:'markupPct', label:'Default markup on cost', unit:'%'},
+    {k:'minOrder', label:'Minimum order value (excl. VAT)', unit:'R', hint:'Small jobs take just as much preparation. 0 = no minimum.'} ] },
+];
+
+function sjFmtR(n){ return 'R '+(Number(n)||0).toFixed(2).replace(/\B(?=(\d{3})+(?!\d))/g,','); }
+function sjFmtR0(n){ return 'R '+Math.round(Number(n)||0).toString().replace(/\B(?=(\d{3})+(?!\d))/g,','); }
+function sjFmtN(n,d){ return (Number(n)||0).toFixed(d===undefined?2:d); }
+function sjEsc(s){ return String(s===null||s===undefined?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function sjDownload(name, text, type){
+  try{
+    const blob = new Blob(['﻿'+text], {type: type||'text/csv;charset=utf-8'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href=url; a.download=name; document.body.appendChild(a); a.click();
+    setTimeout(()=>{ document.body.removeChild(a); URL.revokeObjectURL(url); }, 500);
+  }catch(e){ alert('Could not download the file: '+((e&&e.message)||e)); }
+}
+function sjUpsertSetting(prev, rec){ const arr = Array.isArray(prev) ? prev.filter(x=>x && x.id!==rec.id) : []; return [...arr, rec]; }
+const SJ_KINDS = {
+  signjob: { icon:'📐', title:'Sign Job Calculator', sub:'Width × height → material used, waste, hours, access & travel → your quote price', draft:'sgr_signjob_draft_v1', word:'piece', words:'Pieces', namePh:'e.g. Van + shop sign + banner', descPh:'e.g. Van sides — name & phone' },
+  film:    { icon:'🎞', title:'Architectural Film Calculator', sub:'Window and wall film by section → layout on the roll, waste, fitting time by surface → your quote price', draft:'sgr_film_draft_v1', word:'section', words:'Sections', namePh:'e.g. Office frosting — ground floor', descPh:'e.g. Boardroom glass wall' },
+  vehicle: { icon:'🚗', title:'Vehicle Wrap Calculator', sub:'Vehicle + package → panels on the roll, waste, hours → your quote price · printable “from” price list', draft:'sgr_vehicle_draft_v1', word:'panel', words:'Panels', namePh:'e.g. Hilux double cab — full wrap', descPh:'e.g. Left side' },
+};
+function sjBlankLine(){ return { id:'sjl-'+Date.now().toString(36)+Math.random().toString(36).slice(2,6), desc:'', materialId:'', w:'', h:'', qty:'1', lam:false, surface:'flat' }; }
+function sjBlankJob(kind){
+  const j = sjBlankJobBase();
+  if(kind==='film'){ j.trimMm='20'; j.hrsInstallAuto=true; }
+  if(kind==='vehicle'){ j.trimMm='50'; j.callOut=false; }
+  return j;
+}
+
+/* ── Material add / edit modal ─────────────────────────────────────────── */
+function SjMaterialModal({ material, typeOptions, onSave, onClose }){
+  const isEdit = !!(material && material.id);
+  const [f, setF] = useState(()=>({ name:'', type:'', kind:'roll', widthMm:'', usableMm:'', lengthMm:'50000', pricePerM2:'', printed:false, laminate:false, panelMode:'split', clientDesc:'', properties:'', supplier:'', code:'', ...(material||{}) }));
+  const [unitPrice, setUnitPrice] = useState('');
+  const set = (k,v) => setF(p=>({ ...p, [k]:v }));
+  const area = sjNum(f.widthMm) * sjNum(f.lengthMm) / 1e6;
+  const iCls = 'w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:ring-2 focus:ring-brand-400';
+  const lCls = 'block text-xs font-semibold text-gray-600 mb-1';
+  function applyUnitPrice(){ const p=sjNum(unitPrice); if(p>0 && area>0) set('pricePerM2', String(Math.round(p/area*100)/100)); }
+  function save(){
+    if(!String(f.name).trim()) return alert('Give the material a name.');
+    if(!(sjNum(f.widthMm)>0)) return alert('Enter the roll or sheet width in mm.');
+    if(f.kind==='sheet' && !(sjNum(f.lengthMm)>0)) return alert('A sheet needs its length (the short side) in mm.');
+    if(f.kind==='roll' && sjNum(f.usableMm)>sjNum(f.widthMm)) return alert('The usable width cannot be wider than the roll.');
+    const out = { ...f, name:String(f.name).trim(), type:String(f.type||'').trim(),
+      widthMm: sjNum(f.widthMm), usableMm: f.kind==='sheet' ? '' : (sjNum(f.usableMm)>0 ? sjNum(f.usableMm) : sjNum(f.widthMm)),
+      lengthMm: sjNum(f.lengthMm) || (f.kind==='roll' ? 50000 : 0), pricePerM2: sjNum(f.pricePerM2),
+      clientDesc:String(f.clientDesc||'').trim(), properties:String(f.properties||'').trim().slice(0,600), example:false };
+    onSave(out);
+  }
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-2xl max-h-[92vh] overflow-y-auto">
+        <div className="flex items-center justify-between px-6 py-4 border-b sticky top-0 bg-white z-10">
+          <h2 className="text-lg font-bold text-gray-800">{isEdit?'Edit material':'Add material'}</h2>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
+        </div>
+        <div className="p-6 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="sm:col-span-2"><label className={lCls}>Material name *</label><input className={iCls} value={f.name} onChange={e=>set('name',e.target.value)} placeholder="e.g. Cut vinyl cast 1260"/></div>
+            <div><label className={lCls}>Type</label>
+              <input className={iCls} list="sj-type-list" value={f.type} onChange={e=>set('type',e.target.value)} placeholder="Cut vinyl"/>
+              <datalist id="sj-type-list">{typeOptions.map(t=><option key={t} value={t}/>)}</datalist>
+            </div>
+          </div>
+          <div>
+            <label className={lCls}>Comes as</label>
+            <div className="flex gap-2">
+              {[['roll','🧻 Roll'],['sheet','⬛ Sheet / board']].map(([v,l])=>(
+                <button key={v} type="button" onClick={()=>setF(p=>({ ...p, kind:v, panelMode: v==='sheet' ? 'none' : (p.panelMode==='none' ? (p.printed?'overlap':'split') : p.panelMode), lengthMm: v==='sheet' ? (p.kind==='sheet'?p.lengthMm:'') : (p.kind==='roll'?p.lengthMm:'50000') }))}
+                  className={'px-4 py-2 rounded-xl text-sm font-bold border '+(f.kind===v?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200 hover:border-brand-300')}>{l}</button>
+              ))}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div><label className={lCls}>{f.kind==='sheet'?'Sheet width — long side (mm) *':'Roll width (mm) *'}</label><input type="number" min="0" className={iCls} value={f.widthMm} onChange={e=>set('widthMm',e.target.value)}/></div>
+            {f.kind==='roll'
+              ? <div><label className={lCls}>Usable width (mm)</label><input type="number" min="0" className={iCls} value={f.usableMm} onChange={e=>set('usableMm',e.target.value)} placeholder="roll minus pinch-roller edges"/></div>
+              : <div/>}
+            <div><label className={lCls}>{f.kind==='sheet'?'Sheet length — short side (mm) *':'Roll length (mm)'}</label><input type="number" min="0" className={iCls} value={f.lengthMm} onChange={e=>set('lengthMm',e.target.value)}/></div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div><label className={lCls}>Price per m² excl. VAT</label><input type="number" min="0" step="0.01" className={iCls} value={f.pricePerM2} onChange={e=>set('pricePerM2',e.target.value)}/></div>
+            <div><label className={lCls}>…or price per {f.kind==='sheet'?'sheet':'roll'} excl. VAT</label>
+              <div className="flex gap-2"><input type="number" min="0" step="0.01" className={iCls} value={unitPrice} onChange={e=>setUnitPrice(e.target.value)} placeholder={area>0?(sjFmtN(area,2)+' m² per '+(f.kind==='sheet'?'sheet':'roll')):'enter sizes first'}/>
+                <button type="button" onClick={applyUnitPrice} disabled={!(area>0&&sjNum(unitPrice)>0)} className="px-3 rounded-lg bg-gray-800 text-white text-xs font-bold disabled:opacity-40 whitespace-nowrap">→ per m²</button></div>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <label className="flex items-center gap-2 text-sm text-gray-700 border rounded-lg px-3 py-2 cursor-pointer"><input type="checkbox" checked={!!f.printed} onChange={e=>set('printed',e.target.checked)} className="w-4 h-4 accent-orange-500"/> Printed (adds ink)</label>
+            <label className="flex items-center gap-2 text-sm text-gray-700 border rounded-lg px-3 py-2 cursor-pointer"><input type="checkbox" checked={!!f.laminate} onChange={e=>set('laminate',e.target.checked)} className="w-4 h-4 accent-orange-500"/> Laminate by default</label>
+            <select className={iCls} value={f.panelMode} onChange={e=>set('panelMode',e.target.value)} title="Too wide for the roll? Overlap = print/banner panels · Split = cut vinyl between the letters · Never = boards">
+              {Object.keys(SJ_PANEL_MODES).map(k=><option key={k} value={k}>{SJ_PANEL_MODES[k]}</option>)}
+            </select>
+          </div>
+          <div><label className={lCls}>Description on the client quote</label><input className={iCls} value={f.clientDesc} onChange={e=>set('clientDesc',e.target.value)} placeholder="e.g. Cast vinyl lettering (7+ years outdoors)"/></div>
+          <div><label className={lCls}>Properties — briefly describe the material ({String(f.properties||'').length}/600)</label>
+            <textarea rows="3" maxLength={600} className={iCls} value={f.properties} onChange={e=>set('properties',e.target.value)} placeholder="Durability outdoors, finish, adhesive, what surfaces and jobs it suits, any handling notes…"/></div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div><label className={lCls}>Supplier</label><input className={iCls} value={f.supplier} onChange={e=>set('supplier',e.target.value)}/></div>
+            <div><label className={lCls}>Code / SKU</label><input className={iCls} value={f.code} onChange={e=>set('code',e.target.value)}/></div>
+          </div>
+        </div>
+        <div className="flex justify-end gap-3 px-6 py-4 border-t bg-gray-50 sticky bottom-0">
+          <button onClick={onClose} className="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-100">Cancel</button>
+          <button onClick={save} className="px-6 py-2 rounded-lg bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600">Save material</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Import preview modal (CSV or Excel) ───────────────────────────────── */
+function SjImportModal({ materials, onImport, onClose }){
+  const [plan, setPlan] = useState(null);
+  const [fileName, setFileName] = useState('');
+  const [error, setError] = useState('');
+  function readText(text, name){
+    try{ setPlan(sjPlanMaterialImport(text, materials)); setFileName(name); setError(''); }
+    catch(e){ setError('Could not read the file: '+((e&&e.message)||e)); }
+  }
+  function loadFile(file){
+    if(!file) return;
+    setPlan(null); setError('');
+    if(/\.xlsx?$/i.test(file.name)){
+      if(!window.XLSX){ setError('The spreadsheet reader has not loaded. Save the sheet as CSV and choose that file instead.'); return; }
+      const r = new FileReader();
+      r.onload = ev => { try{ const x = sgrWorkbookFirstSheetCsv(window.XLSX, new Uint8Array(ev.target.result)); readText(x.csv, file.name+' (sheet: '+x.sheet+')'); } catch(e){ setError('Could not read '+file.name+': '+((e&&e.message)||e)); } };
+      r.readAsArrayBuffer(file); return;
+    }
+    const r = new FileReader();
+    r.onload = ev => {
+      const text = String(ev.target.result||'');
+      if(text.indexOf('�')!==-1){ const r2=new FileReader(); r2.onload=e2=>readText(String(e2.target.result||''), file.name); r2.readAsText(file,'windows-1252'); return; }
+      readText(text, file.name);
+    };
+    r.readAsText(file);
+  }
+  const counts = plan ? plan.rows.reduce((c,r)=>{ c[r.status]=(c[r.status]||0)+1; return c; }, {}) : {};
+  const canImport = plan && !plan.fileErrors.length && ((counts.new||0)+(counts.update||0))>0;
+  const badge = { new:'bg-emerald-100 text-emerald-700', update:'bg-blue-100 text-blue-700', unchanged:'bg-gray-100 text-gray-500', error:'bg-red-100 text-red-700' };
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b">
+          <h2 className="text-lg font-bold text-gray-800">Import materials</h2>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
+        </div>
+        <div className="p-6 space-y-4 overflow-y-auto flex-1">
+          <div className="bg-blue-50 border border-blue-200 rounded-xl p-4 text-xs text-blue-900 space-y-1">
+            <p><strong>CSV or Excel (first sheet).</strong> First row = headers. Only <strong>Name</strong> and <strong>Width mm</strong> are required; a sheet also needs <strong>Max length mm</strong> (its short side).</p>
+            <p>Give either <strong>Price per m2</strong> or <strong>Price per roll or sheet</strong> — the per-m² price is worked out from the size. Existing materials are matched by ID, then Code, then Name and <strong>updated</strong>; blank cells keep the current value. Nothing is deleted.</p>
+            <button type="button" onClick={()=>sjDownload('signacore-materials-template.csv', sjTemplateCsv())} className="mt-1 underline font-bold">⬇ Download the template</button>
+          </div>
+          <label className="flex flex-col items-center justify-center border-2 border-dashed border-gray-300 rounded-xl p-6 cursor-pointer hover:border-brand-400 hover:bg-brand-50/30">
+            <span className="text-2xl">📄</span>
+            <span className="text-sm font-bold text-gray-700 mt-1">{fileName || 'Choose a .csv or .xlsx file'}</span>
+            <span className="text-xs text-gray-400">Nothing is saved until you press Import</span>
+            <input type="file" accept=".csv,.txt,.xlsx,.xls" className="hidden" onChange={e=>{ loadFile(e.target.files&&e.target.files[0]); e.target.value=''; }}/>
+          </label>
+          {error && <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-sm">{error}</div>}
+          {plan && plan.fileErrors.length>0 && <div className="bg-red-50 border border-red-200 text-red-700 rounded-lg p-3 text-sm space-y-1">{plan.fileErrors.map((e,i)=><p key={i}>{e}</p>)}</div>}
+          {plan && !plan.fileErrors.length && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap gap-2 text-xs font-bold">
+                {['new','update','unchanged','error'].filter(s=>counts[s]).map(s=><span key={s} className={'rounded-full px-2.5 py-1 '+badge[s]}>{counts[s]} {s==='new'?'new':s==='update'?'to update':s==='unchanged'?'unchanged':'with errors (skipped)'}</span>)}
+                {plan.ignored.length>0 && <span className="rounded-full px-2.5 py-1 bg-amber-50 text-amber-700">Ignored columns: {plan.ignored.join(', ')}</span>}
+              </div>
+              <div className="border rounded-xl overflow-x-auto">
+                <table className="w-full text-xs min-w-[720px]">
+                  <thead className="bg-gray-50 text-gray-500"><tr>
+                    <th className="px-2 py-2 text-left">Row</th><th className="px-2 py-2 text-left">Status</th><th className="px-2 py-2 text-left">Material</th>
+                    <th className="px-2 py-2 text-right">Width</th><th className="px-2 py-2 text-right">R/m²</th><th className="px-2 py-2 text-left">Notes</th></tr></thead>
+                  <tbody>{plan.rows.map(r=>(
+                    <tr key={r.rowNum} className="border-t align-top">
+                      <td className="px-2 py-1.5 text-gray-400">{r.rowNum}</td>
+                      <td className="px-2 py-1.5"><span className={'rounded px-1.5 py-0.5 font-bold '+badge[r.status]}>{r.status}</span></td>
+                      <td className="px-2 py-1.5 font-semibold text-gray-800">{r.material.name||'—'}<span className="font-normal text-gray-400"> · {r.material.kind}</span></td>
+                      <td className="px-2 py-1.5 text-right tabular-nums">{r.material.widthMm||''}</td>
+                      <td className="px-2 py-1.5 text-right tabular-nums">{r.material.pricePerM2!==undefined&&r.material.pricePerM2!==''?sjFmtN(r.material.pricePerM2):''}</td>
+                      <td className="px-2 py-1.5">{r.errors.map((e,i)=><p key={'e'+i} className="text-red-600">{e}</p>)}{r.warnings.map((w,i)=><p key={'w'+i} className="text-amber-600">{w}</p>)}</td>
+                    </tr>))}</tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
+        <div className="flex justify-end gap-3 px-6 py-4 border-t bg-gray-50">
+          <button onClick={onClose} className="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-100">Cancel</button>
+          <button disabled={!canImport} onClick={()=>onImport(plan)} className="px-6 py-2 rounded-lg bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600 disabled:opacity-40 disabled:cursor-not-allowed">
+            Import {plan?((counts.new||0)+(counts.update||0)):''} material{plan&&((counts.new||0)+(counts.update||0))===1?'':'s'}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── Materials (price book) panel ──────────────────────────────────────── */
+function SjMaterialsPanel({ materials, setMaterials }){
+  const list = Array.isArray(materials) ? materials : [];
+  const [search, setSearch] = useState('');
+  const [typeF, setTypeF] = useState('');
+  const [editing, setEditing] = useState(null); // material object, or {} for new
+  const [showImport, setShowImport] = useState(false);
+  const [msg, setMsg] = useState('');
+  const types = [...new Set(list.map(m=>m.type).filter(Boolean))].sort();
+  const typeOptions = [...new Set([...SJ_TYPE_SUGGESTIONS, ...types])];
+  const q = search.trim().toLowerCase();
+  const shown = list.filter(m=>(!typeF || m.type===typeF) && (!q || [m.name,m.type,m.properties,m.clientDesc,m.supplier,m.code].join(' ').toLowerCase().includes(q)))
+    .slice().sort((a,b)=>String(a.type||'').localeCompare(String(b.type||''))||String(a.name||'').localeCompare(String(b.name||'')));
+  function flash(t){ setMsg(t); setTimeout(()=>setMsg(''), 3500); }
+  function saveMat(m){
+    const now = new Date().toISOString();
+    if(m.id) setMaterials(prev=>(prev||[]).map(x=>x.id===m.id?{ ...m, updatedAt:now }:x));
+    else setMaterials(prev=>[...(prev||[]), { ...m, id:sjNewMaterialId(), createdAt:now, updatedAt:now }]);
+    setEditing(null); flash('Material saved ✓');
+  }
+  function delMat(m){
+    if(!window.confirm('Remove "'+m.name+'" from your price book?\n\nSaved jobs keep their own copy of it.')) return;
+    setMaterials(prev=>(prev||[]).filter(x=>x.id!==m.id));
+  }
+  function dupMat(m){ const c={ ...m }; delete c.id; c.name = m.name+' (copy)'; setEditing(c); }
+  function loadExamples(){
+    if(!window.confirm('Add the 11 example materials? Their prices are examples only — replace them with your own.')) return;
+    const now = new Date().toISOString();
+    setMaterials(prev=>[...(prev||[]), ...SJ_EXAMPLE_MATERIALS.map(m=>({ ...m, id:sjNewMaterialId(), createdAt:now, updatedAt:now, example:true }))]);
+    flash('Example materials added — edit the prices to your own');
+  }
+  function doImport(plan){
+    const res = sjApplyMaterialImport(plan, list);
+    setMaterials(res.list);
+    setShowImport(false);
+    flash('Imported: '+res.added+' new, '+res.updated+' updated ✓');
+  }
+  const btn = 'flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-bold transition-colors';
+  return (
+    <div className="bg-white rounded-2xl border p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-bold text-gray-700">📚 My materials — price book</h3>
+          <p className="text-xs text-gray-400 mt-0.5">Roll or sheet size, price per m² excl. VAT and a short description of each material. The calculator reads everything from here.</p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          <button onClick={()=>setEditing({})} className={btn+' bg-brand-500 hover:bg-brand-600 text-white'}>＋ Add material</button>
+          <button onClick={()=>setShowImport(true)} className={btn+' bg-gray-800 hover:bg-gray-900 text-white'}>⬆ Import CSV / Excel</button>
+          <button onClick={()=>sjDownload('signacore-materials-'+new Date().toISOString().slice(0,10)+'.csv', sjMaterialExportCsv(list))} disabled={!list.length} className={btn+' bg-white border border-gray-200 text-gray-700 hover:border-brand-300 disabled:opacity-40'}>⬇ Export</button>
+        </div>
+      </div>
+      {msg && <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-lg px-3 py-2 text-xs font-semibold">{msg}</div>}
+      {list.length===0 ? (
+        <div className="text-center py-10 border-2 border-dashed border-gray-200 rounded-2xl">
+          <div className="text-4xl">📚</div>
+          <p className="font-bold text-gray-700 mt-2">Your price book is empty</p>
+          <p className="text-xs text-gray-400 mt-1 max-w-md mx-auto">Import your own materials from a spreadsheet, add them one by one, or start from the examples and change the prices.</p>
+          <div className="flex flex-wrap justify-center gap-2 mt-4">
+            <button onClick={()=>setShowImport(true)} className={btn+' bg-gray-800 text-white'}>⬆ Import CSV / Excel</button>
+            <button onClick={()=>sjDownload('signacore-materials-template.csv', sjTemplateCsv())} className={btn+' bg-white border border-gray-200 text-gray-700'}>⬇ Template</button>
+            <button onClick={()=>setEditing({})} className={btn+' bg-brand-500 text-white'}>＋ Add material</button>
+            <button onClick={loadExamples} className={btn+' bg-white border border-gray-200 text-gray-700'}>✨ Load examples</button>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex flex-wrap gap-2">
+            <input value={search} onChange={e=>setSearch(e.target.value)} placeholder="🔍 Search name, properties, supplier…" className="flex-1 min-w-[200px] border border-gray-200 rounded-lg px-3 py-2 text-sm"/>
+            <select value={typeF} onChange={e=>setTypeF(e.target.value)} className="border border-gray-200 rounded-lg px-3 py-2 text-sm">
+              <option value="">All types ({list.length})</option>
+              {types.map(t=><option key={t} value={t}>{t} ({list.filter(m=>m.type===t).length})</option>)}
+            </select>
+          </div>
+          <div className="border border-gray-200 rounded-xl overflow-x-auto">
+            <table className="w-full text-xs min-w-[860px]">
+              <thead className="bg-gray-50 border-b text-gray-500"><tr>
+                <th className="px-3 py-2.5 text-left">Material</th>
+                <th className="px-2 py-2.5 text-left">Size</th>
+                <th className="px-2 py-2.5 text-right">R / m²</th>
+                <th className="px-2 py-2.5 text-left">Use</th>
+                <th className="px-2 py-2.5 text-left w-[34%]">Properties</th>
+                <th className="px-2 py-2.5 w-24"></th></tr></thead>
+              <tbody>
+                {shown.map(m=>(
+                  <tr key={m.id} className="border-t hover:bg-gray-50 align-top">
+                    <td className="px-3 py-2">
+                      <p className="font-bold text-gray-800">{m.name}{m.example&&<span className="ml-1.5 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded px-1">example price</span>}</p>
+                      <p className="text-gray-400">{m.type||'—'}{m.supplier?' · '+m.supplier:''}{m.code?' · '+m.code:''}</p>
+                    </td>
+                    <td className="px-2 py-2 text-gray-600 whitespace-nowrap">{m.kind==='sheet' ? ('Sheet '+m.widthMm+' × '+m.lengthMm) : ('Roll '+m.widthMm+(m.usableMm&&Number(m.usableMm)!==Number(m.widthMm)?' (usable '+m.usableMm+')':''))}</td>
+                    <td className="px-2 py-2 text-right font-semibold tabular-nums text-gray-800">{sjFmtR(m.pricePerM2)}</td>
+                    <td className="px-2 py-2 text-gray-600">
+                      <div className="flex flex-wrap gap-1">
+                        {m.printed&&<span className="bg-purple-50 text-purple-700 rounded px-1.5 py-0.5">printed</span>}
+                        {m.laminate&&<span className="bg-sky-50 text-sky-700 rounded px-1.5 py-0.5">laminate</span>}
+                        <span className="bg-gray-100 text-gray-600 rounded px-1.5 py-0.5">{m.panelMode==='split'?'split letters':m.panelMode==='none'?'no split':'panels'}</span>
+                      </div>
+                    </td>
+                    <td className="px-2 py-2 text-gray-600">{m.properties||<span className="text-gray-300 italic">No description yet</span>}</td>
+                    <td className="px-2 py-2 text-right whitespace-nowrap">
+                      <button onClick={()=>setEditing(m)} className="text-brand-600 hover:underline font-bold mr-2">Edit</button>
+                      <button onClick={()=>dupMat(m)} className="text-gray-500 hover:underline mr-2" title="Duplicate">⧉</button>
+                      <button onClick={()=>delMat(m)} className="text-red-500 hover:underline" title="Remove">✕</button>
+                    </td>
+                  </tr>
+                ))}
+                {shown.length===0&&<tr><td colSpan="6" className="px-3 py-6 text-center text-gray-400">No materials match.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+      {editing && <SjMaterialModal material={editing} typeOptions={typeOptions} onSave={saveMat} onClose={()=>setEditing(null)}/>}
+      {showImport && <SjImportModal materials={list} onImport={doImport} onClose={()=>setShowImport(false)}/>}
+    </div>
+  );
+}
+
+/* ── My rates panel ────────────────────────────────────────────────────── */
+function SjRatesPanel({ calcSettings, setCalcSettings }){
+  const saved = Array.isArray(calcSettings) ? calcSettings.find(x=>x&&x.id===SJ_SETTINGS_ID) : null;
+  const [f, setF] = useState(()=>{ const r = sjRatesFrom(calcSettings); const o={}; Object.keys(r).forEach(k=>o[k]=String(r[k])); return o; });
+  const [msg, setMsg] = useState('');
+  const current = sjRatesFrom(calcSettings);
+  const dirty = Object.keys(SJ_DEFAULT_RATES).some(k=>sjNum(f[k])!==current[k]) || !saved;
+  function save(){
+    const rec = { id:SJ_SETTINGS_ID, updatedAt:new Date().toISOString() };
+    Object.keys(SJ_DEFAULT_RATES).forEach(k=>{ rec[k] = Math.max(0, sjNum(f[k])); });
+    setCalcSettings(prev=>{ const arr = Array.isArray(prev) ? prev.filter(x=>x&&x.id!==SJ_SETTINGS_ID) : []; return [...arr, rec]; });
+    setMsg('Rates saved ✓'); setTimeout(()=>setMsg(''), 3000);
+  }
+  function resetExamples(){
+    if(!window.confirm('Put back the example rates? Your own rates are replaced when you press Save.')) return;
+    const o={}; Object.keys(SJ_DEFAULT_RATES).forEach(k=>o[k]=String(SJ_DEFAULT_RATES[k])); setF(o);
+  }
+  const iCls = 'w-28 border border-gray-300 rounded-lg px-2 py-1.5 text-sm text-right bg-amber-50 focus:ring-2 focus:ring-brand-400';
+  return (
+    <div className="bg-white rounded-2xl border p-5 space-y-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h3 className="font-bold text-gray-700">⚙️ My rates</h3>
+          <p className="text-xs text-gray-400 mt-0.5">Set once. All amounts excl. VAT. Hourly rates are what an hour <em>costs</em> you, without profit.</p>
+        </div>
+        <div className="flex gap-2">
+          <button onClick={resetExamples} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-600 hover:border-brand-300">↺ Example values</button>
+          <button onClick={save} disabled={!dirty} className="rounded-xl px-4 py-2 text-xs font-bold bg-brand-500 hover:bg-brand-600 text-white disabled:opacity-40">💾 Save rates</button>
+        </div>
+      </div>
+      {!saved && <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-xs">These are <strong>example values</strong>. Put in your own and press <strong>Save rates</strong>.</div>}
+      {msg && <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-lg px-3 py-2 text-xs font-semibold">{msg}</div>}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
+        {SJ_RATE_GROUPS.map(g=>(
+          <div key={g.title} className="border border-gray-200 rounded-xl overflow-hidden">
+            <div className="bg-gray-50 px-4 py-2 border-b"><p className="text-xs font-black text-gray-700 uppercase tracking-wide">{g.title}</p>{g.note&&<p className="text-[11px] text-gray-400">{g.note}</p>}</div>
+            <div className="divide-y">
+              {g.fields.map(fd=>(
+                <div key={fd.k} className="flex items-center justify-between gap-3 px-4 py-2">
+                  <div className="min-w-0"><p className="text-sm text-gray-700">{fd.label}</p>{fd.hint&&<p className="text-[11px] text-gray-400">{fd.hint}</p>}
+                    {fd.k==='markupPct'&&<p className="text-[11px] text-blue-600">{sjNum(f.markupPct)}% markup = {sjFmtN(sjMarginFromMarkup(sjNum(f.markupPct)),1)}% margin</p>}</div>
+                  <div className="flex items-center gap-1.5 flex-shrink-0">
+                    <input type="number" min="0" step="any" className={iCls} value={f[fd.k]} onChange={e=>{ const v=e.target.value; setF(p=>({ ...p, [fd.k]:v })); }}/>
+                    <span className="text-xs text-gray-400 w-10">{fd.unit}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        ))}
+      </div>
+      <p className="text-[11px] text-gray-400">Deposit and balance follow your quote rule: 100% when the total is R 5,000 or less incl. VAT, otherwise 80% (or the custom % you set on a quote).</p>
+    </div>
+  );
+}
+
+/* ── Conflict notice: shown when a save merged someone else's price-book edits ── */
+function SjConflictBanner(){
+  const [items, setItems] = useState([]);
+  useEffect(()=>{
+    const on = e => { const d = e && e.detail; if(d && Array.isArray(d.conflicts) && d.conflicts.length) setItems(prev=>[...prev, ...d.conflicts.map(c=>({ ...c, section:d.section, at:new Date().toLocaleTimeString('en-ZA',{hour:'2-digit',minute:'2-digit'}) }))].slice(-8)); };
+    window.addEventListener('sgr-calc-merge-conflict', on);
+    return ()=>window.removeEventListener('sgr-calc-merge-conflict', on);
+  }, []);
+  if(!items.length) return null;
+  const fmtV = v => v===undefined||v===null||v==='' ? '(blank)' : v===true ? 'yes' : v===false ? 'no' : (typeof v==='object' ? 'a different set' : String(v).slice(0,60));
+  const LBL = { name:'name', type:'type', kind:'roll / sheet', widthMm:'width', usableMm:'usable width', lengthMm:'length', pricePerM2:'price per m²', printed:'printed', laminate:'laminate', panelMode:'panels', clientDesc:'client description', properties:'properties', supplier:'supplier', code:'code', pkgMaterials:'vehicle package materials', overrides:'vehicle defaults' };
+  SJ_RATE_GROUPS.forEach(g=>g.fields.forEach(f=>{ LBL[f.k]=f.label; }));
+  const lbl = f => LBL[f] || f;
+  return (
+    <div className="bg-amber-50 border border-amber-300 rounded-2xl p-4 text-xs text-amber-900 space-y-1.5">
+      <div className="flex items-start justify-between gap-3">
+        <p className="font-black">⚠ Someone else changed the same {items.some(i=>i.section==='calcSettings')?'rates / settings':'materials'} while you were editing</p>
+        <button onClick={()=>setItems([])} className="text-amber-700 hover:text-amber-900 font-bold">Dismiss</button>
+      </div>
+      {items.map((c,i)=>(
+        <p key={i}>{c.at} · <strong>{c.name}</strong>: {c.kind==='same-field'
+          ? <>you both changed <strong>{c.fields.map(lbl).join(', ')}</strong>. Your value was kept; theirs was {c.fields.map(f=>lbl(f)+' '+fmtV(c.theirs[f])).join(', ')}. Change it back if theirs was right.</>
+          : c.kind==='kept-after-remove' ? <>it was removed on another screen after you edited it — your edited copy was kept.</>
+          : c.kind==='kept-both-new' ? <>it was also created on another screen at the same time — your version was kept.</>
+          : <>you removed it but it was edited on another screen — their edited copy was kept.</>}</p>
+      ))}
+    </div>
+  );
+}
+
+/* ── Roll comparison: the same piece on every eligible material ───────── */
+function SjCompareModal({ line, current, materials, rates, trimMm, onUse, onClose }){
+  const [sameType, setSameType] = useState(!!(current && current.type));
+  const cmp = sjCompareRolls(line, materials, rates, trimMm, { sameType, current });
+  const curRow = cmp.ok.find(x=>current && x.m.id===current.id);
+  const best = cmp.ok[0];
+  const saving = best && curRow ? curRow.r.cost - best.r.cost : 0;
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b">
+          <div>
+            <h2 className="text-lg font-bold text-gray-800">⇄ Compare rolls & sheets</h2>
+            <p className="text-xs text-gray-500">{String(line.desc||'').trim()||'This piece'} · {sjNum(line.w)} × {sjNum(line.h)} mm × {Math.max(1,Math.round(sjNum(line.qty)))}{sjNum(trimMm)>0?' · '+sjNum(trimMm)+' mm bleed per side':''}{line.lam?' · laminated':''}</p>
+          </div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
+        </div>
+        <div className="px-6 py-3 border-b bg-gray-50 flex flex-wrap items-center gap-3 text-xs">
+          <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={sameType} onChange={()=>setSameType(true)} disabled={!(current&&current.type)} className="accent-orange-500"/> Only <strong>{(current&&current.type)||'the same type'}</strong></label>
+          <label className="flex items-center gap-1.5 cursor-pointer"><input type="radio" checked={!sameType} onChange={()=>setSameType(false)} className="accent-orange-500"/> All materials in the price book</label>
+          {best && curRow && saving>0.005 && <span className="ml-auto bg-emerald-100 text-emerald-800 font-bold rounded-full px-3 py-1">Cheapest saves {sjFmtR(saving)} on this piece</span>}
+          {best && curRow && !(saving>0.005) && <span className="ml-auto bg-blue-50 text-blue-700 font-bold rounded-full px-3 py-1">Your choice is already the cheapest</span>}
+        </div>
+        <div className="overflow-auto flex-1">
+          <table className="w-full text-xs min-w-[860px]">
+            <thead className="bg-white sticky top-0 border-b text-gray-500"><tr>
+              <th className="px-3 py-2 text-left">Material</th><th className="px-2 py-2 text-left">Width</th><th className="px-2 py-2 text-left">Layout</th>
+              <th className="px-2 py-2 text-right">Used m²</th><th className="px-2 py-2 text-right">Waste</th><th className="px-2 py-2 text-right">Waste R</th><th className="px-2 py-2 text-right">Cost</th><th className="px-2 py-2"></th></tr></thead>
+            <tbody>
+              {cmp.ok.map((x,i)=>(
+                <tr key={x.m.id} className={'border-t align-top '+(i===0?'bg-emerald-50':current&&x.m.id===current.id?'bg-blue-50':'')}>
+                  <td className="px-3 py-2"><p className="font-bold text-gray-800">{i===0&&'⭐ '}{x.m.name}{current&&x.m.id===current.id&&<span className="ml-1.5 text-[10px] font-bold text-blue-700 bg-blue-100 rounded px-1">current</span>}</p><p className="text-gray-400">{x.m.type||'—'} · {sjFmtR(x.m.pricePerM2)}/m²</p></td>
+                  <td className="px-2 py-2 text-gray-600 whitespace-nowrap">{x.m.kind==='sheet'?('Sheet '+x.m.widthMm+' × '+x.m.lengthMm):('Roll '+x.m.widthMm+(sjUsable(x.m)!==sjNum(x.m.widthMm)?' ('+sjUsable(x.m)+')':''))}</td>
+                  <td className="px-2 py-2 text-gray-600">{x.r.layout}</td>
+                  <td className="px-2 py-2 text-right tabular-nums">{sjFmtN(x.r.usedM2)}</td>
+                  <td className={'px-2 py-2 text-right tabular-nums font-semibold '+(x.r.wastePct>0.3?'text-red-600':x.r.wastePct>0.15?'text-amber-600':'text-gray-600')}>{Math.round(x.r.wastePct*100)}%</td>
+                  <td className="px-2 py-2 text-right tabular-nums">{sjFmtR(x.r.wasteR)}</td>
+                  <td className="px-2 py-2 text-right tabular-nums font-bold text-gray-800">{sjFmtR(x.r.cost)}</td>
+                  <td className="px-2 py-2 text-right">{!(current&&x.m.id===current.id) && <button onClick={()=>onUse(x.m.id)} className="text-xs bg-gray-800 text-white font-bold rounded-lg px-3 py-1">Use</button>}</td>
+                </tr>
+              ))}
+              {cmp.bad.map(x=>(
+                <tr key={x.m.id} className="border-t text-gray-400"><td className="px-3 py-2">{x.m.name}</td><td colSpan="7" className="px-2 py-2">✕ {x.r.error}</td></tr>
+              ))}
+              {!cmp.ok.length && !cmp.bad.length && <tr><td colSpan="8" className="px-3 py-8 text-center text-gray-400">No other materials of this type. Choose “All materials”.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        <p className="px-6 py-3 border-t text-[11px] text-gray-400">Same layout rules as the calculator: usable width, straight or rotated, gap {sjNum(rates.gapMm)} mm, panels with {sjNum(rates.overlapMm)} mm overlap or split between letters where the material allows, boards never split. Cost = material + ink + laminate for this piece.</p>
+      </div>
+    </div>
+  );
+}
+
+/* ── Printable vehicle "from" price list ───────────────────────────────── */
+function SjVehiclePriceList({ materials, rates, calcSettings, setCalcSettings, onClose }){
+  const vs = sjVehicleSettingsFrom(calcSettings);
+  const [inclVat, setInclVat] = useState(false);
+  const mx = sjVehiclePriceMatrix(materials, rates, vs);
+  const setPkgMat = (pkg, id) => setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); return sjUpsertSetting(prev, { ...cur, pkgMaterials:{ ...(cur.pkgMaterials||{}), [pkg]: id }, updatedAt:new Date().toISOString() }); });
+  const cellVal = c => c.error ? null : (inclVat ? c.roundedInc : c.rounded);
+  function printList(){
+    const head = SJ_VEHICLE_PACKAGES.map(p=>'<th>'+sjEsc(p.short)+'</th>').join('');
+    const body = mx.rows.map(r=>'<tr><td class="v">'+sjEsc(r.vehicle.label)+'</td>'+SJ_VEHICLE_PACKAGES.map(p=>{ const c=r.cells[p.id]; const v=cellVal(c); return '<td>'+(v===null?'—':sjFmtR0(v))+'</td>'; }).join('')+'</tr>').join('');
+    const mats = SJ_VEHICLE_PACKAGES.map(p=>{ const m=(materials||[]).find(x=>String(x.id)===sjVehicleMaterialFor(p.id, vs, materials)); return '<li><strong>'+sjEsc(p.short)+':</strong> '+sjEsc(m?(m.clientDesc||m.name):'—')+'</li>'; }).join('');
+    const html = '<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Vehicle graphics — from prices</title><style>*{box-sizing:border-box}body{font-family:Arial,sans-serif;color:#111;padding:14mm 16mm;font-size:12px}h1{font-size:20px;margin:0 0 2px}p.sub{color:#555;margin:0 0 14px}table{width:100%;border-collapse:collapse}th{background:#06065c;color:#fff;text-align:right;padding:8px;font-size:11px}th:first-child{text-align:left}td{border-bottom:1px solid #e5e7eb;padding:8px;text-align:right;font-variant-numeric:tabular-nums}td.v{text-align:left;font-weight:700}tr:nth-child(even) td{background:#f8fafc}ul{padding-left:16px;color:#444;margin:12px 0 0}.foot{margin-top:14px;color:#666;font-size:10px;line-height:1.5}@media print{button{display:none}}</style></head><body>'
+      +'<h1>“From” prices — vehicle graphics</h1><p class="sub">Prices '+(inclVat?'incl. VAT ('+rates.vatPct+'%)':'excl. VAT')+', rounded up to the nearest R50 · '+new Date().toLocaleDateString('en-ZA',{day:'numeric',month:'long',year:'numeric'})+'</p>'
+      +'<table><thead><tr><th>Vehicle</th>'+head+'</tr></thead><tbody>'+body+'</tbody></table>'
+      +'<ul>'+mats+'</ul>'
+      +'<p class="foot">Starting prices for a standard vehicle of each type, including design, production and fitting at our workshop. The final price depends on the vehicle, the design and the condition of the paintwork; removal of old graphics is quoted separately. A written quote follows after we have seen the vehicle.</p>'
+      +'<button onclick="window.print()" style="margin-top:12px;padding:8px 16px;font-weight:700">🖨 Print</button></body></html>';
+    const w = window.open('', '_blank', 'width=1000,height=760');
+    if(!w){ alert('Allow pop-ups for this site to print the price list.'); return; }
+    w.document.open(); w.document.write(html); w.document.close();
+    setTimeout(()=>{ try{ w.focus(); w.print(); }catch(e){} }, 400);
+  }
+  return (
+    <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4" onClick={e=>e.target===e.currentTarget&&onClose()}>
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-5xl max-h-[92vh] flex flex-col overflow-hidden">
+        <div className="flex items-center justify-between px-6 py-4 border-b">
+          <div><h2 className="text-lg font-bold text-gray-800">📋 “From” price list — vehicle graphics</h2>
+            <p className="text-xs text-gray-500">Every vehicle × package with your rates and markup ({rates.markupPct}%), rounded up to the nearest R50. Give it out when someone asks “roughly what does that cost?”.</p></div>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
+        </div>
+        <div className="px-6 py-3 border-b bg-gray-50 grid grid-cols-1 md:grid-cols-4 gap-2">
+          {SJ_VEHICLE_PACKAGES.map(p=>{ const sel = sjVehicleMaterialFor(p.id, vs, materials); return (
+            <label key={p.id} className="text-xs"><span className="block font-semibold text-gray-600 mb-0.5">{p.short} — material</span>
+              <select value={sel} onChange={e=>setPkgMat(p.id, e.target.value)} className={'w-full border rounded-lg px-2 py-1.5 bg-white '+(sel?'border-gray-200':'border-red-300')}>
+                <option value="">— choose {p.matHint} —</option>
+                {(materials||[]).slice().sort((a,b)=>String(a.name).localeCompare(String(b.name))).map(m=><option key={m.id} value={m.id}>{m.name}</option>)}
+              </select></label>); })}
+        </div>
+        <div className="overflow-auto flex-1 p-6">
+          <table className="w-full text-sm">
+            <thead><tr className="bg-gray-900 text-white text-xs"><th className="text-left px-3 py-2 rounded-tl-lg">Vehicle</th>{SJ_VEHICLE_PACKAGES.map(p=><th key={p.id} className="text-right px-3 py-2">{p.short}</th>)}</tr></thead>
+            <tbody>{mx.rows.map(r=>(
+              <tr key={r.vehicle.id} className="border-b">
+                <td className="px-3 py-2 font-bold text-gray-800">{r.vehicle.label}</td>
+                {SJ_VEHICLE_PACKAGES.map(p=>{ const c=r.cells[p.id]; const v=cellVal(c); return (
+                  <td key={p.id} className="px-3 py-2 text-right tabular-nums" title={c.error?c.error:('Cost '+sjFmtR(c.cost)+' · exact '+sjFmtR(inclVat?c.incVat:c.exVat)+' · '+sjFmtN(c.netM2)+' m² net / '+sjFmtN(c.usedM2)+' m² used'+(c.minApplied?' · minimum order':''))}>
+                    {v===null ? <span className="text-red-500 text-xs">{c.error}</span> : <span className="font-semibold">{sjFmtR0(v)}{c.isOverride&&<span className="text-blue-600" title="Uses your saved default for this vehicle"> •</span>}</span>}
+                  </td>); })}
+              </tr>))}</tbody>
+          </table>
+          <p className="text-[11px] text-gray-400 mt-3">Built from the vehicle presets (or your saved default — marked •) with design, production and fitting hours, {SJ_VEHICLE_PACKAGES[1].trimMm} mm bleed on wraps, your materials and My rates. Hover a price for the exact figure.</p>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4 border-t bg-gray-50">
+          <label className="flex items-center gap-2 text-sm text-gray-700 cursor-pointer"><input type="checkbox" checked={inclVat} onChange={e=>setInclVat(e.target.checked)} className="w-4 h-4 accent-orange-500"/> Show prices incl. VAT</label>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="px-4 py-2 rounded-lg border text-sm text-gray-600 hover:bg-gray-100">Close</button>
+            <button onClick={printList} className="px-6 py-2 rounded-lg bg-brand-500 text-white text-sm font-semibold hover:bg-brand-600">🖨 Print price list</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ── The calculator (Sign Job · Architectural Film · Vehicle Wrap) ───────── */
+function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMaterials, calcSettings, setCalcSettings }){
+  kind = SJ_KINDS[kind] ? kind : 'signjob';
+  const K = SJ_KINDS[kind];
+  const [view, setView] = useState('calc');
+  const materials = Array.isArray(calcMaterials) ? calcMaterials : [];
+  const rates = sjRatesFrom(calcSettings);
+  const ratesSaved = Array.isArray(calcSettings) && calcSettings.some(x=>x&&x.id===SJ_SETTINGS_ID);
+  const vs = sjVehicleSettingsFrom(calcSettings);
+  const draft0 = useMemo(()=>{ try{ const d=JSON.parse(localStorage.getItem(K.draft)||'null'); return d&&Array.isArray(d.lines)?d:null; }catch(e){ return null; } }, []);
+  const [jobName, setJobName] = useState(draft0 ? (draft0.jobName||'') : '');
+  const [clientRef, setClientRef] = useState(draft0 ? (draft0.clientRef||'') : '');
+  const [lines, setLines] = useState(draft0 && draft0.lines.length ? draft0.lines : [sjBlankLine()]);
+  const [job, setJob] = useState(draft0 ? { ...sjBlankJob(kind), ...(draft0.job||{}) } : sjBlankJob(kind));
+  const [snapMats, setSnapMats] = useState(draft0 && draft0.snapMats ? draft0.snapMats : {}); // materials carried by a loaded saved estimate
+  const [editingId, setEditingId] = useState(draft0 ? (draft0.editingId||null) : null);
+  const [quoteMode, setQuoteMode] = useState(draft0 && draft0.quoteMode==='separate' ? 'separate' : 'spread');
+  const [veh, setVeh] = useState(draft0 && draft0.veh ? draft0.veh : { vehicleId:'car', pkg:'full' });
+  const [showSaved, setShowSaved] = useState(false);
+  const [compareLine, setCompareLine] = useState(null);
+  const [showPriceList, setShowPriceList] = useState(false);
+  const [msg, setMsg] = useState('');
+
+  useEffect(()=>{
+    try{ localStorage.setItem(K.draft, JSON.stringify({ jobName, clientRef, lines, job, snapMats, editingId, quoteMode, veh })); }catch(e){}
+  }, [jobName, clientRef, lines, job, snapMats, editingId, quoteMode, veh]);
+
+  const matMap = useMemo(()=>{ const mm = new Map(); materials.forEach(m=>mm.set(String(m.id), m)); return mm; }, [materials]);
+  const matById = id => { if(id===undefined||id===null||id==='') return null; return matMap.get(String(id)) || (snapMats[String(id)] ? { ...snapMats[String(id)], _snapshot:true } : null); };
+  const filmAuto = kind==='film' ? sjFilmAutoHours(lines, rates) : 0;
+  const installAuto = kind==='film' && job.hrsInstallAuto!==false;
+  const effJob = installAuto ? { ...job, hrsInstall: String(Math.round(filmAuto*100)/100) } : job;
+  const res = sjComputeJob(lines, matById, rates, effJob);
+  const mySaved = (savedCalcs||[]).filter(c=>c && c.kind===kind);
+
+  const grouped = useMemo(()=>{
+    const g = {};
+    materials.slice().sort((a,b)=>String(a.name||'').localeCompare(String(b.name||''))).forEach(m=>{ const t=m.type||'Other'; (g[t]=g[t]||[]).push(m); });
+    return Object.keys(g).sort().map(t=>[t,g[t]]);
+  }, [materials]);
+
+  function flash(t){ setMsg(t); setTimeout(()=>setMsg(''), 5000); }
+  const updLine = (id,k,v) => setLines(prev=>prev.map(l=>{
+    if(l.id!==id) return l;
+    const u = { ...l, [k]:v };
+    if(k==='materialId'){ const m = matById(v); if(m && m.kind!=='sheet') u.lam = !!m.laminate; if(m && m.kind==='sheet') u.lam=false; }
+    return u;
+  }));
+  const addLine = () => setLines(prev=>{ const last = prev[prev.length-1]; return [...prev, { ...sjBlankLine(), materialId: last ? last.materialId : '', lam: last ? !!last.lam : false, surface: last ? (last.surface||'flat') : 'flat' }]; });
+  const dupLine = l => setLines(prev=>{ const i=prev.findIndex(x=>x.id===l.id); const c={ ...l, id:sjBlankLine().id }; const n=prev.slice(); n.splice(i+1,0,c); return n; });
+  const delLine = id => setLines(prev=>prev.length>1 ? prev.filter(l=>l.id!==id) : [sjBlankLine()]);
+  const setJ = (k,v) => setJob(p=>({ ...p, [k]:v }));
+
+  // ── Vehicle helpers ──
+  const vehMatId = kind==='vehicle' ? sjVehicleMaterialFor(veh.pkg, vs, materials) : '';
+  const vehPreset = kind==='vehicle' ? sjVehiclePreset(veh.vehicleId, veh.pkg, vs) : null;
+  function loadVehicle(vehicleId, pkg, ask){
+    const hasWork = lines.some(l=>sjNum(l.w)>0||sjNum(l.h)>0||String(l.desc||'').trim());
+    if(ask && hasWork && !window.confirm('Replace the current panels and hours with the '+((SJ_VEHICLES.find(v=>v.id===vehicleId)||{}).label||'')+' — '+((SJ_VEHICLE_PACKAGES.find(p=>p.id===pkg)||{}).short||'')+' preset?')) return;
+    const vj = sjVehicleJob(vehicleId, pkg, vs, materials);
+    setVeh({ vehicleId, pkg });
+    setLines(vj.lines.length ? vj.lines : [sjBlankLine()]);
+    setJob(p=>({ ...p, ...vj.job }));
+    if(!jobName.trim()) setJobName(((SJ_VEHICLES.find(v=>v.id===vehicleId)||{}).label||'')+' — '+((SJ_VEHICLE_PACKAGES.find(p=>p.id===pkg)||{}).short||''));
+  }
+  function setVehPkgMaterial(id){
+    const old = vehMatId;
+    setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); return sjUpsertSetting(prev, { ...cur, pkgMaterials:{ ...(cur.pkgMaterials||{}), [veh.pkg]: id }, updatedAt:new Date().toISOString() }); });
+    const m = matById(id);
+    setLines(prev=>prev.map(l=>(!l.materialId || String(l.materialId)===String(old)) ? { ...l, materialId:id, lam: !!(m && m.laminate && m.kind!=='sheet') } : l));
+  }
+  function saveVehicleDefault(){
+    const v = SJ_VEHICLES.find(x=>x.id===veh.vehicleId), p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg);
+    const ls = lines.filter(l=>sjNum(l.w)>0&&sjNum(l.h)>0).map(l=>({ desc:l.desc, w:String(l.w), h:String(l.h), qty:String(l.qty||1), lam:!!l.lam, ...(l.materialId && String(l.materialId)!==String(vehMatId) ? { materialId:String(l.materialId) } : {}) }));
+    if(!ls.length) return alert('Add at least one panel with a width and height first.');
+    if(!window.confirm('Save these '+ls.length+' panels, the hours and the bleed as the default for '+v.label+' — '+p.short+'?\n\nThe “from” price list will use them.')) return;
+    setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const ov = { ...(cur.overrides||{}) }; ov[v.id] = { ...(ov[v.id]||{}), [p.id]: { lines: ls, hours:{ design:sjNum(job.hrsDesign), production:sjNum(job.hrsProduction), install:sjNum(job.hrsInstall) }, trimMm: sjNum(job.trimMm) } }; return sjUpsertSetting(prev, { ...cur, overrides: ov, updatedAt:new Date().toISOString() }); });
+    flash('Saved as the default for '+v.label+' — '+p.short);
+  }
+  function resetVehicleDefault(){
+    const v = SJ_VEHICLES.find(x=>x.id===veh.vehicleId), p = SJ_VEHICLE_PACKAGES.find(x=>x.id===veh.pkg);
+    if(!window.confirm('Go back to the built-in preset for '+v.label+' — '+p.short+'? Your saved default for it is removed.')) return;
+    setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const ov = { ...(cur.overrides||{}) }; const inner = { ...(ov[v.id]||{}) }; delete inner[p.id]; ov[v.id] = inner; return sjUpsertSetting(prev, { ...cur, overrides: ov, updatedAt:new Date().toISOString() }); });
+  }
+
+  function newJob(){
+    if(!window.confirm('Start a new estimate? The current one is cleared (saved estimates are kept).')) return;
+    setJobName(''); setClientRef(''); setLines([sjBlankLine()]); setJob(sjBlankJob(kind)); setSnapMats({}); setEditingId(null);
+  }
+  function buildCalc(asNew){
+    const used = {};
+    lines.forEach(l=>{ const m=matById(l.materialId); if(m){ const c={ ...m }; delete c._snapshot; used[String(l.materialId)]=c; } });
+    const plan = sjQuotePlan(res, quoteMode);
+    const existing = !asNew && editingId ? (savedCalcs||[]).find(c=>c.id===editingId) : null;
+    return {
+      id: existing ? existing.id : Date.now(),
+      num: existing ? existing.num : getNextCalcNum(savedCalcs),
+      kind,
+      name: jobName.trim() || '(Unnamed)',
+      clientRef: clientRef.trim(),
+      date: new Date().toISOString().slice(0,10),
+      items: plan.items, itemsNoDesign: plan.itemsNoDesign, designFee: plan.designFee,
+      markup: res.markupPct, costTotal: sjRound2(res.cost), sellExVat: res.quoteEx, vatAmt: res.vat, sellIncVat: res.quoteInc,
+      sjData: { v:2, kind, lines: lines.map(l=>({ ...l })), job: { ...effJob }, materials: used, rates: { ...rates }, quoteMode, veh: kind==='vehicle' ? { ...veh } : undefined,
+                totals: { netM2: sjRound2(res.netM2), usedM2: sjRound2(res.usedM2), wasteR: sjRound2(res.wasteR), profit: sjRound2(res.profit), minApplied: res.minApplied, designFee: plan.designFee } },
+    };
+  }
+  function saveJob(asNew){
+    if(res.errors) return alert('Fix the lines marked in red first.');
+    if(!(res.cost>0)) return alert('Add at least one '+K.word+' (material, width, height) or some hours before saving.');
+    const calc = buildCalc(asNew);
+    if(!calc.items.length) return alert('Nothing to save yet.');
+    setSavedCalcs(prev=>{ const arr = Array.isArray(prev)?prev:[]; return arr.some(c=>c.id===calc.id) ? arr.map(c=>c.id===calc.id?calc:c) : [calc, ...arr]; });
+    setEditingId(calc.id);
+    flash(calc.num+' saved ✓ — in a quote use “📊 Import from Calc” to add it');
+  }
+  function loadJob(c){
+    const d = c && c.sjData; if(!d) return;
+    if(res.cost>0 && !window.confirm('Replace the current estimate with '+c.num+' — '+c.name+'?')) return;
+    setJobName(c.name==='(Unnamed)'||c.name==='(Unnamed job)'?'':c.name); setClientRef(c.clientRef||'');
+    setLines((d.lines&&d.lines.length?d.lines:[sjBlankLine()]).map(l=>({ ...l })));
+    setJob({ ...sjBlankJob(kind), ...(d.job||{}) }); setSnapMats(d.materials||{}); setEditingId(c.id);
+    setQuoteMode(d.quoteMode==='separate'?'separate':'spread');
+    if(d.veh) setVeh(d.veh);
+    setShowSaved(false); setView('calc');
+    flash(c.num+' opened');
+  }
+  function deleteJob(c){
+    if(!window.confirm('Delete saved estimate '+c.num+' — '+c.name+'?\n\nQuotes that already imported it are not changed.')) return;
+    setSavedCalcs(prev=>(prev||[]).filter(x=>x.id!==c.id));
+    if(editingId===c.id) setEditingId(null);
+  }
+
+  const tabBtn = (v,l) => (
+    <button key={v} onClick={()=>setView(v)} className={'px-3.5 py-1.5 rounded-lg text-xs font-bold transition-all '+(view===v?'bg-gray-800 text-white':'text-gray-600 hover:bg-gray-100')}>{l}</button>
+  );
+  const nIn = 'w-full border border-gray-200 rounded-lg px-2 py-1.5 text-sm text-right bg-amber-50/60 focus:ring-2 focus:ring-brand-400 focus:bg-white';
+  const smIn = 'w-20 border border-gray-200 rounded-lg px-2 py-1.5 text-sm text-right bg-amber-50/60 focus:ring-2 focus:ring-brand-400 focus:bg-white';
+  const editingCalc = editingId ? mySaved.find(c=>c.id===editingId) : null;
+
+  const jobField = (k, label, unit, sub) => (
+    <div className="flex items-center justify-between gap-2 py-1.5">
+      <div className="min-w-0 flex-1"><p className="text-sm text-gray-700">{label}</p>{sub&&<p className="text-[11px] text-gray-400">{sub}</p>}</div>
+      <div className="flex items-center gap-1.5 flex-shrink-0"><input type="number" min="0" step="any" className={smIn} value={job[k]} onChange={e=>setJ(k,e.target.value)} placeholder="0"/><span className="text-xs text-gray-400 w-8">{unit}</span></div>
+    </div>
+  );
+  const row = (label, value, cls, sub) => (
+    <div className={'flex justify-between gap-3 '+(cls||'text-gray-600')}><span>{label}{sub&&<span className="text-gray-400 font-normal"> {sub}</span>}</span><span className="tabular-nums font-semibold whitespace-nowrap">{value}</span></div>
+  );
+  const colCount = kind==='film' ? 13 : 12;
+
+  return (
+    <div className="space-y-4">
+      {/* Header */}
+      <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 bg-brand-500 rounded-xl flex items-center justify-center text-white text-lg flex-shrink-0">{K.icon}</div>
+            <div>
+              <h2 className="font-black text-gray-900 text-base">{K.title}</h2>
+              <p className="text-xs text-gray-400">{K.sub}</p>
+            </div>
+          </div>
+          <div className="flex items-center gap-1 bg-gray-50 border border-gray-200 rounded-xl p-1">
+            {tabBtn('calc','🧮 Calculator')}
+            {tabBtn('materials','📚 Materials ('+materials.length+')')}
+            {tabBtn('rates','⚙️ My rates'+(ratesSaved?'':' •'))}
+          </div>
+        </div>
+      </div>
+
+      <SjConflictBanner/>
+      {view==='materials' && <SjMaterialsPanel materials={materials} setMaterials={setCalcMaterials}/>}
+      {view==='rates' && <SjRatesPanel calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>}
+
+      {view==='calc' && (
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_360px] gap-4 items-start">
+          <div className="space-y-4 min-w-0">
+            {/* Job details */}
+            <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm">
+              <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-3 items-end">
+                <div><label className="block text-xs font-semibold text-gray-500 mb-1">Job name</label>
+                  <input value={jobName} onChange={e=>setJobName(e.target.value)} placeholder={K.namePh} className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm"/></div>
+                <div><label className="block text-xs font-semibold text-gray-500 mb-1">Client / reference</label>
+                  <input value={clientRef} onChange={e=>setClientRef(e.target.value)} placeholder="Client name" className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm"/></div>
+                <div className="flex gap-2">
+                  <button onClick={()=>setShowSaved(true)} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300 whitespace-nowrap">📂 Saved ({mySaved.length})</button>
+                  <button onClick={newJob} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">＋ New</button>
+                </div>
+              </div>
+              {editingCalc && <p className="text-xs text-blue-700 mt-2">Editing saved estimate <strong>{editingCalc.num}</strong> — “Update” overwrites it, “Save as new” keeps both.</p>}
+              {!ratesSaved && <p className="text-xs text-amber-700 mt-2">⚠ You are using example rates. <button onClick={()=>setView('rates')} className="underline font-bold">Set your own rates</button>.</p>}
+            </div>
+
+            {/* Vehicle & package */}
+            {kind==='vehicle' && (
+              <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-3">
+                <div className="flex flex-wrap items-end gap-3">
+                  <label className="text-xs"><span className="block font-semibold text-gray-500 mb-1">Vehicle</span>
+                    <select value={veh.vehicleId} onChange={e=>loadVehicle(e.target.value, veh.pkg, true)} className="border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white">
+                      {SJ_VEHICLES.map(v=><option key={v.id} value={v.id}>{v.label}</option>)}
+                    </select></label>
+                  <div className="text-xs"><span className="block font-semibold text-gray-500 mb-1">Package</span>
+                    <div className="flex flex-wrap gap-1">{SJ_VEHICLE_PACKAGES.map(p=>(
+                      <button key={p.id} onClick={()=>loadVehicle(veh.vehicleId, p.id, true)} className={'px-3 py-2 rounded-lg text-xs font-bold border '+(veh.pkg===p.id?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200 hover:border-brand-300')}>{p.short}</button>))}</div></div>
+                  <label className="text-xs flex-1 min-w-[200px]"><span className="block font-semibold text-gray-500 mb-1">Material for {(SJ_VEHICLE_PACKAGES.find(p=>p.id===veh.pkg)||{}).short}</span>
+                    <select value={vehMatId} onChange={e=>setVehPkgMaterial(e.target.value)} className={'w-full border rounded-lg px-3 py-2 text-sm bg-white '+(vehMatId?'border-gray-200':'border-red-300')}>
+                      <option value="">— choose {(SJ_VEHICLE_PACKAGES.find(p=>p.id===veh.pkg)||{}).matHint} —</option>
+                      {grouped.map(([t,ms])=>(<optgroup key={t} label={t}>{ms.map(mm=><option key={mm.id} value={mm.id}>{mm.name} · {sjFmtR(mm.pricePerM2)}/m²</option>)}</optgroup>))}
+                    </select></label>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button onClick={()=>loadVehicle(veh.vehicleId, veh.pkg, true)} disabled={!materials.length} className="rounded-xl px-3 py-2 font-bold bg-gray-800 text-white disabled:opacity-40">↻ Load panels & hours</button>
+                  <button onClick={saveVehicleDefault} className="rounded-xl px-3 py-2 font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">💾 Save as default for this vehicle</button>
+                  {vehPreset && vehPreset.isOverride && <><span className="text-blue-700 font-semibold">Using your saved default</span><button onClick={resetVehicleDefault} className="underline text-gray-500">built-in preset</button></>}
+                  <button onClick={()=>setShowPriceList(true)} className="ml-auto rounded-xl px-3 py-2 font-bold bg-brand-500 hover:bg-brand-600 text-white">📋 “From” price list</button>
+                </div>
+              </div>
+            )}
+
+            {/* Step 1 — lines */}
+            <div className="bg-white border border-gray-200 rounded-2xl shadow-sm overflow-hidden">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 border-b bg-gray-50">
+                <div><p className="text-sm font-black text-gray-800">① {K.words}</p><p className="text-[11px] text-gray-400">One line per {K.word}, sizes in mm. The cheapest layout on the roll or sheet is chosen for you — ⇄ compares every roll.</p></div>
+                <div className="flex items-center gap-3">
+                  <label className="flex items-center gap-1.5 text-xs text-gray-600" title="Added to every side of each piece before it is laid on the roll — for trimming on site or wrapping edges">Bleed per side
+                    <input type="number" min="0" step="1" value={job.trimMm} onChange={e=>setJ('trimMm',e.target.value)} placeholder="0" className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-sm text-right bg-amber-50/60"/> mm</label>
+                  <button onClick={addLine} disabled={!materials.length} className="rounded-xl px-3 py-2 text-xs font-bold bg-brand-500 hover:bg-brand-600 text-white disabled:opacity-40">＋ Add {K.word}</button>
+                </div>
+              </div>
+              {materials.length===0 ? (
+                <div className="text-center py-10 px-4">
+                  <div className="text-4xl">📚</div>
+                  <p className="font-bold text-gray-700 mt-2">First add your materials</p>
+                  <p className="text-xs text-gray-400 mt-1">The calculators share one price book: each material's roll or sheet size and price per m².</p>
+                  <button onClick={()=>setView('materials')} className="mt-4 rounded-xl px-4 py-2 text-xs font-bold bg-gray-800 text-white">Go to Materials →</button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs min-w-[980px]">
+                    <thead className="text-gray-500 border-b"><tr>
+                      <th className="px-2 py-2 text-left w-6">#</th>
+                      <th className="px-2 py-2 text-left">Description</th>
+                      <th className="px-2 py-2 text-left w-56">Material</th>
+                      <th className="px-2 py-2 text-right w-20">Width</th>
+                      <th className="px-2 py-2 text-right w-20">Height</th>
+                      <th className="px-2 py-2 text-right w-14">Qty</th>
+                      {kind==='film' && <th className="px-2 py-2 text-left w-28">Surface</th>}
+                      <th className="px-2 py-2 text-center w-10" title="Laminate">Lam</th>
+                      <th className="px-2 py-2 text-right w-16">Net m²</th>
+                      <th className="px-2 py-2 text-right w-16">Used m²</th>
+                      <th className="px-2 py-2 text-right w-14">Waste</th>
+                      <th className="px-2 py-2 text-right w-24">Cost</th>
+                      <th className="px-1 py-2 w-16"></th></tr></thead>
+                    <tbody>
+                      {res.rows.map((x,idx)=>{
+                        const l = x.line, m = x.m, r = x.r;
+                        return (
+                          <React.Fragment key={l.id}>
+                            <tr className="border-t border-gray-100">
+                              <td className="px-2 pt-2 text-gray-400 font-bold align-top">{idx+1}</td>
+                              <td className="px-1 pt-1.5 align-top"><input value={l.desc} onChange={e=>updLine(l.id,'desc',e.target.value)} placeholder={K.descPh} className="w-full border border-gray-200 rounded-lg px-2 py-1.5 text-sm"/></td>
+                              <td className="px-1 pt-1.5 align-top">
+                                <select value={l.materialId} onChange={e=>updLine(l.id,'materialId',e.target.value)} className={'w-full border rounded-lg px-2 py-1.5 text-sm bg-white '+(l.materialId?'border-gray-200':'border-amber-300')}>
+                                  <option value="">— choose material —</option>
+                                  {grouped.map(([t,ms])=>(<optgroup key={t} label={t}>{ms.map(mm=><option key={mm.id} value={mm.id}>{mm.name} · {sjFmtR(mm.pricePerM2)}/m²</option>)}</optgroup>))}
+                                  {m && m._snapshot && <option value={l.materialId}>{m.name} (saved copy)</option>}
+                                </select>
+                              </td>
+                              <td className="px-1 pt-1.5 align-top"><input type="number" min="0" value={l.w} onChange={e=>updLine(l.id,'w',e.target.value)} placeholder="mm" className={nIn}/></td>
+                              <td className="px-1 pt-1.5 align-top"><input type="number" min="0" value={l.h} onChange={e=>updLine(l.id,'h',e.target.value)} placeholder="mm" className={nIn}/></td>
+                              <td className="px-1 pt-1.5 align-top"><input type="number" min="1" step="1" value={l.qty} onChange={e=>updLine(l.id,'qty',e.target.value)} className={nIn}/></td>
+                              {kind==='film' && <td className="px-1 pt-1.5 align-top"><select value={l.surface||'flat'} onChange={e=>updLine(l.id,'surface',e.target.value)} className="w-full border border-gray-200 rounded-lg px-2 py-1.5 text-sm bg-white">{Object.keys(SJ_SURFACES).map(s=><option key={s} value={s}>{SJ_SURFACES[s].label}</option>)}</select></td>}
+                              <td className="px-1 pt-2.5 text-center align-top"><input type="checkbox" checked={!!l.lam && !(m&&m.kind==='sheet')} disabled={!m||m.kind==='sheet'} onChange={e=>updLine(l.id,'lam',e.target.checked)} className="w-4 h-4 accent-orange-500"/></td>
+                              <td className="px-2 pt-2.5 text-right tabular-nums align-top">{r.empty&&!r.netM2?'—':sjFmtN(r.netM2)}</td>
+                              <td className="px-2 pt-2.5 text-right tabular-nums align-top">{r.empty||r.error?'—':sjFmtN(r.usedM2)}</td>
+                              <td className={'px-2 pt-2.5 text-right tabular-nums align-top font-semibold '+(r.wastePct>0.3?'text-red-600':r.wastePct>0.15?'text-amber-600':'text-gray-600')}>{r.empty||r.error?'—':Math.round(r.wastePct*100)+'%'}</td>
+                              <td className="px-2 pt-2.5 text-right tabular-nums align-top font-bold text-gray-800">{r.empty||r.error?'—':sjFmtR(r.cost)}</td>
+                              <td className="px-1 pt-2 text-right align-top whitespace-nowrap">
+                                <button onClick={()=>setCompareLine(l)} disabled={!(sjNum(l.w)>0&&sjNum(l.h)>0)} className="text-blue-600 hover:text-blue-800 font-bold px-1 disabled:opacity-30" title="Compare rolls & sheets for this piece">⇄</button>
+                                <button onClick={()=>dupLine(l)} className="text-gray-400 hover:text-gray-700 px-1" title="Duplicate line">⧉</button>
+                                <button onClick={()=>delLine(l.id)} className="text-gray-300 hover:text-red-500 px-1" title="Remove line">✕</button>
+                              </td>
+                            </tr>
+                            <tr>
+                              <td></td>
+                              <td colSpan={colCount-1} className="px-1 pb-2.5 pt-1">
+                                {m ? (
+                                  <div className="flex flex-wrap items-start gap-x-3 gap-y-1 text-[11px] bg-slate-50 border border-slate-100 rounded-lg px-2.5 py-1.5">
+                                    <span className="font-bold text-slate-700">ⓘ {m.name}</span>
+                                    <span className="text-slate-500">{m.kind==='sheet'?('Sheet '+m.widthMm+' × '+m.lengthMm+' mm'):('Roll '+m.widthMm+' mm'+(sjUsable(m)!==sjNum(m.widthMm)?' (usable '+sjUsable(m)+')':''))}</span>
+                                    <span className="text-slate-500">{sjFmtR(m.pricePerM2)}/m²{m.printed?' · printed':''}</span>
+                                    <span className="text-slate-500">{m.panelMode==='split'?'splits between letters':m.panelMode==='none'?'never split':'panels with overlap'}</span>
+                                    {m._snapshot && <span className="text-amber-700 font-semibold">no longer in your price book — using the copy saved with this estimate</span>}
+                                    <span className="basis-full text-slate-600"><span className="font-semibold text-slate-500">Properties: </span>{m.properties || <em className="text-slate-400">none described — add a short description under Materials.</em>}</span>
+                                    {!r.empty && !r.error && <span className="basis-full text-blue-700">↳ {r.layout}{r.wasteR>0.005?' · waste '+sjFmtR(r.wasteR):''}</span>}
+                                    {r.error && <span className="basis-full text-red-600 font-semibold">⚠ {r.error}</span>}
+                                  </div>
+                                ) : (r.error ? <p className="text-[11px] text-red-600 font-semibold px-1">⚠ {r.error}</p> : null)}
+                              </td>
+                            </tr>
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                  <div className="px-4 py-2 border-t bg-gray-50 flex flex-wrap gap-x-6 gap-y-1 text-xs text-gray-600">
+                    <span>Net <strong className="text-gray-800">{sjFmtN(res.netM2)} m²</strong> <span className="text-gray-400">(what the client sees)</span></span>
+                    <span>Used <strong className="text-gray-800">{sjFmtN(res.usedM2)} m²</strong> <span className="text-gray-400">(what you pay for)</span></span>
+                    <span>Waste <strong className={res.wasteR>0?'text-red-600':'text-gray-800'}>{sjFmtN(res.wasteM2)} m² · {sjFmtR(res.wasteR)}</strong></span>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Step 2 — labour, access, travel */}
+            <div className="bg-white border border-gray-200 rounded-2xl shadow-sm">
+              <div className="px-4 py-3 border-b bg-gray-50"><p className="text-sm font-black text-gray-800">② Hours, access & travel</p><p className="text-[11px] text-gray-400">For this job. Rates come from My rates.</p></div>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-x-6 px-4 py-2 divide-y md:divide-y-0">
+                <div className="divide-y">
+                  <p className="text-[11px] font-black text-gray-400 uppercase tracking-wider pt-1 pb-1">Hours</p>
+                  {jobField('hrsDesign','Design & artwork','h', sjFmtR(rates.rateDesign)+'/h')}
+                  {jobField('hrsProduction','Production','h', 'print, plot, weed, tape, laminate · '+sjFmtR(rates.rateProduction)+'/h')}
+                  {kind==='film' ? (
+                    <div className="flex items-center justify-between gap-2 py-1.5">
+                      <div className="min-w-0 flex-1"><p className="text-sm text-gray-700">Installation</p>
+                        <p className="text-[11px] text-gray-400">{installAuto ? 'automatic from the surfaces · ' : 'typed in · '}{sjFmtR(rates.rateInstall)}/h{!installAuto && <button onClick={()=>setJob(p=>({ ...p, hrsInstallAuto:true }))} className="ml-1 underline text-blue-600">use automatic ({sjFmtN(filmAuto,1)} h)</button>}</p></div>
+                      <div className="flex items-center gap-1.5 flex-shrink-0"><input type="number" min="0" step="any" className={smIn+(installAuto?' text-blue-700 font-semibold':'')} value={installAuto ? String(Math.round(filmAuto*10)/10) : job.hrsInstall} onChange={e=>setJob(p=>({ ...p, hrsInstall:e.target.value, hrsInstallAuto:false }))}/><span className="text-xs text-gray-400 w-8">h</span></div>
+                    </div>
+                  ) : jobField('hrsInstall','Installation','h', 'all fitters together · '+sjFmtR(rates.rateInstall)+'/h')}
+                </div>
+                <div className="divide-y">
+                  <p className="text-[11px] font-black text-gray-400 uppercase tracking-wider pt-1 pb-1">Access</p>
+                  {jobField('towerDays','Scaffold tower','days', sjFmtR(rates.towerDay)+'/day')}
+                  {jobField('cherryDays','Cherry picker','days', sjFmtR(rates.cherryDay+rates.harnessDay)+'/day incl. harness + '+sjFmtR(rates.cherryDelivery)+' delivery')}
+                </div>
+                <div className="divide-y">
+                  <p className="text-[11px] font-black text-gray-400 uppercase tracking-wider pt-1 pb-1">Travel & extras</p>
+                  {jobField('kmOneWay','Distance to client, one way','km', sjFmtR(rates.kmRate)+'/km, both ways')}
+                  <label className="flex items-center justify-between gap-2 py-1.5 cursor-pointer">
+                    <span className="text-sm text-gray-700">Call-out fee <span className="text-[11px] text-gray-400">{sjFmtR(rates.callOut)} when there is installation or travel</span></span>
+                    <input type="checkbox" checked={job.callOut!==false} onChange={e=>setJ('callOut',e.target.checked)} className="w-4 h-4 accent-orange-500"/>
+                  </label>
+                  {jobField('extrasR','Extras (eyelets, fixings, stand-offs, sealant)','R')}
+                  {jobField('boughtInR','Bought-in & subcontract','R','lightbox, LEDs, electrician — at your cost')}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Summary */}
+          <div className="space-y-3 xl:sticky xl:top-4">
+            <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-2 text-xs">
+              <p className="text-xs font-black text-gray-500 uppercase tracking-widest mb-1">Cost of this job</p>
+              {row('Material', sjFmtR(res.materialR))}
+              {res.inkR>0 && row('Ink', sjFmtR(res.inkR))}
+              {res.lamR>0 && row('Laminate', sjFmtR(res.lamR))}
+              {res.wasteR>0 && row('of which waste', sjFmtR(res.wasteR), 'text-red-600 pl-3', '('+Math.round(res.wasteShareOfMaterials*100)+'% of material)')}
+              {row('Hours', sjFmtR(res.hoursR))}
+              {(res.towerR+res.cherryR)>0 && row('Scaffold tower / cherry picker', sjFmtR(res.towerR+res.cherryR))}
+              {res.travelR>0 && row('Travel'+(res.callOutApplies?' + call-out':''), sjFmtR(res.travelR))}
+              {res.extrasR>0 && row('Extras', sjFmtR(res.extrasR))}
+              {res.boughtInR>0 && row('Bought-in', sjFmtR(res.boughtInR))}
+              <div className="border-t pt-2">{row('Cost of job', sjFmtR(res.cost), 'text-gray-900 text-sm font-black')}</div>
+            </div>
+
+            <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-2 text-xs">
+              <div className="flex items-center justify-between">
+                <p className="text-xs font-black text-gray-500 uppercase tracking-widest">Markup</p>
+                <div className="flex items-center gap-1"><input type="number" min="0" step="1" value={job.markupPct===''?String(rates.markupPct):job.markupPct} onChange={e=>setJ('markupPct',e.target.value)} className="w-16 border border-gray-200 rounded-lg px-2 py-1 text-sm text-right font-bold"/><span className="text-gray-400">%</span></div>
+              </div>
+              <div className="grid grid-cols-5 gap-1">
+                {[25,35,45,60,80].map(v=>(<button key={v} onClick={()=>setJ('markupPct',String(v))} className={'rounded-lg py-1 font-bold '+(Number(res.markupPct)===v?'bg-brand-500 text-white':'bg-gray-100 text-gray-600 hover:bg-gray-200')}>{v}%</button>))}
+              </div>
+              <p className="text-[11px] text-blue-600">{res.markupPct}% markup = {sjFmtN(sjMarginFromMarkup(res.markupPct),1)}% margin{job.markupPct!==''&&Number(job.markupPct)!==rates.markupPct?<button onClick={()=>setJ('markupPct','')} className="ml-2 underline text-gray-500">use default ({rates.markupPct}%)</button>:null}</p>
+              {row('Cost + markup', sjFmtR(res.costPlus))}
+              {res.minApplied && <div className="bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-2 py-1.5">Below your minimum order — quoted at {sjFmtR(rates.minOrder)}</div>}
+            </div>
+
+            <div className="bg-gray-900 text-white rounded-2xl p-4 shadow-sm space-y-1.5 text-xs">
+              {row('Quote price excl. VAT', sjFmtR(res.quoteEx), 'text-white text-sm font-black')}
+              {row('VAT ('+rates.vatPct+'%)', sjFmtR(res.vat), 'text-gray-300')}
+              {row('Quote price incl. VAT', sjFmtR(res.quoteInc), 'text-white text-base font-black')}
+              <div className="border-t border-white/10 pt-1.5 space-y-1">
+                {row('Deposit on acceptance ('+res.deposit.pct+'%)', sjFmtR(res.deposit.amount), 'text-gray-300')}
+                {row('Balance on completion', sjFmtR(res.deposit.balance), 'text-gray-300')}
+              </div>
+              <div className="border-t border-white/10 pt-1.5 space-y-1">
+                {row('What you earn (excl. VAT)', sjFmtR(res.profit), 'text-emerald-300 text-sm font-black')}
+                {row('Margin', sjFmtN(res.marginPct,1)+'%', 'text-gray-300')}
+                {res.netM2>0 && row('Quote price per net m²', sjFmtR(res.perNetM2), 'text-gray-300')}
+              </div>
+            </div>
+
+            {(res.forgot.wastePlusProduction>0.005) && (
+              <div className="bg-red-50 border border-red-200 rounded-2xl p-4 text-xs space-y-1.5">
+                <p className="font-black text-red-800">💡 What is easy to forget</p>
+                {row('Weeding, plotting & laminating', sjFmtR(res.forgot.productionR), 'text-red-900')}
+                {row('Waste on the roll and sheet', sjFmtR(res.forgot.wasteR), 'text-red-900')}
+                {row('Together — share of cost', Math.round(res.forgot.shareOfCost*100)+'%', 'text-red-900')}
+                {row('With your markup', sjFmtR(res.forgot.withMarkup), 'text-red-900 font-black')}
+                <p className="text-[11px] text-red-700">This is what you leave on the table if you only price net m² and fitting hours.</p>
+              </div>
+            )}
+
+            <div className="bg-white border border-gray-200 rounded-2xl p-4 shadow-sm space-y-2 text-xs">
+              <p className="text-xs font-black text-gray-500 uppercase tracking-widest">Save & send to a quote</p>
+              <div className="space-y-1">
+                {[['spread','One quote line per '+K.word,'hours, access & travel spread over the '+K.words.toLowerCase()],['separate',K.words+' + separate service lines','installation, access, travel & extras on their own lines']].map(([v,l,s])=>(
+                  <label key={v} className="flex items-start gap-2 cursor-pointer"><input type="radio" name={'sj-qmode-'+kind} checked={quoteMode===v} onChange={()=>setQuoteMode(v)} className="mt-0.5 accent-orange-500"/><span><span className="font-semibold text-gray-700">{l}</span><br/><span className="text-gray-400">{s}</span></span></label>
+                ))}
+              </div>
+              {res.designFee>0.004 && <p className="text-[11px] bg-blue-50 border border-blue-100 text-blue-800 rounded-lg px-2 py-1.5">Design charge in this price: <strong>{sjFmtR(res.designFee)}</strong> (excl. VAT). When you import it into a quote you choose: put it in the quote's Design & Setup fee, keep it in the line prices, or leave it out.</p>}
+              <div className="flex gap-2 pt-1">
+                <button onClick={()=>saveJob(false)} className="flex-1 rounded-xl py-2 text-xs font-bold bg-brand-500 hover:bg-brand-600 text-white">💾 {editingCalc?('Update '+editingCalc.num):'Save estimate'}</button>
+                {editingCalc && <button onClick={()=>saveJob(true)} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-700">Save as new</button>}
+              </div>
+              {msg && <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 rounded-lg px-2 py-1.5 font-semibold">{msg}</div>}
+              <p className="text-[11px] text-gray-400">In a quote, “📊 Import from Calc” adds the lines at these prices excl. VAT; the quote adds VAT once on its total.</p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {compareLine && (()=>{ const live = lines.find(l=>l.id===compareLine.id) || compareLine; return (
+        <SjCompareModal line={live} current={matById(live.materialId)} materials={materials} rates={rates} trimMm={job.trimMm}
+          onUse={id=>{ updLine(live.id,'materialId',id); setCompareLine(null); }} onClose={()=>setCompareLine(null)}/>); })()}
+      {showPriceList && <SjVehiclePriceList materials={materials} rates={rates} calcSettings={calcSettings} setCalcSettings={setCalcSettings} onClose={()=>setShowPriceList(false)}/>}
+
+      {showSaved && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={e=>e.target===e.currentTarget&&setShowSaved(false)}>
+          <div className="bg-white rounded-2xl shadow-2xl w-full max-w-xl flex flex-col max-h-[80vh] overflow-hidden">
+            <div className="bg-gray-900 px-5 py-4 flex items-center justify-between">
+              <h3 className="text-white font-black text-sm">📂 Saved — {K.title.replace(' Calculator','')}</h3>
+              <button onClick={()=>setShowSaved(false)} className="text-white/70 hover:text-white text-xl font-bold">×</button>
+            </div>
+            <div className="overflow-y-auto flex-1 p-4 space-y-2">
+              {mySaved.length===0 ? <p className="text-center text-sm text-gray-400 py-8">Nothing saved yet.</p> : mySaved.map(c=>(
+                <div key={c.id} className={'border rounded-xl p-3 flex items-start justify-between gap-3 '+(c.id===editingId?'border-brand-300 bg-brand-50/30':'border-gray-200')}>
+                  <div className="min-w-0">
+                    <p className="text-sm font-bold text-gray-800 truncate"><span className="text-xs font-black text-blue-700 bg-blue-50 border border-blue-200 rounded px-1.5 py-0.5 mr-1.5">{c.num}</span>{c.name}</p>
+                    <p className="text-xs text-gray-400 mt-0.5">{c.clientRef?c.clientRef+' · ':''}{c.date} · {(c.sjData&&c.sjData.lines||[]).length} lines · markup {c.markup}%</p>
+                    <p className="text-xs mt-0.5"><span className="text-gray-500">Cost {sjFmtR(c.costTotal)}</span> · <strong className="text-brand-600">{sjFmtR(c.sellExVat)} excl. VAT</strong></p>
+                  </div>
+                  <div className="flex flex-col gap-1 flex-shrink-0">
+                    <button onClick={()=>loadJob(c)} className="text-xs bg-gray-800 text-white font-bold rounded-lg px-3 py-1">Open</button>
+                    <button onClick={()=>deleteJob(c)} className="text-xs text-red-500 hover:underline">Delete</button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ═══════════════════════════════════════════
    CALCULATORS PAGE
 ═══════════════════════════════════════════ */
-function CalculatorsPage({ savedCalcs, setSavedCalcs, completeProducts, setCompleteProducts, inventory, setInventory }) {
-  const [tab,setTab]=useState('signage');
-  const tabs=[['signage','🏷 Signage Costing'],['vinyl','🎞 Architectural Film'],['vehicle','🚗 Vehicle Wrap']];
+function CalculatorsPage({ savedCalcs, setSavedCalcs, completeProducts, setCompleteProducts, inventory, setInventory, calcMaterials, setCalcMaterials, calcSettings, setCalcSettings }) {
+  const [tab,setTab]=useState('signjob');
+  const tabs=[['signjob','📐 Sign Job'],['signage','🏷 Signage Costing'],['vinyl','🎞 Architectural Film'],['vehicle','🚗 Vehicle Wrap']];
   return (
     <div className="p-4 space-y-4">
       <div className="flex gap-2 flex-wrap">
@@ -25372,9 +26483,11 @@ function CalculatorsPage({ savedCalcs, setSavedCalcs, completeProducts, setCompl
           </button>
         ))}
       </div>
-      {tab==='signage'
+      {tab==='signjob'
+        ? <SignJobCalc key="signjob" kind="signjob" savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} calcMaterials={calcMaterials} setCalcMaterials={setCalcMaterials} calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>
+        : tab==='signage'
         ? <SignageCalc savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} inventory={inventory} setInventory={setInventory}/>
-        : tab==='vinyl'?<VinylCalc/>:<VehicleCalc/>}
+        : <SignJobCalc key={tab} kind={tab==='vinyl'?'film':'vehicle'} savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} calcMaterials={calcMaterials} setCalcMaterials={setCalcMaterials} calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>}
     </div>
   );
 }
@@ -33215,7 +34328,10 @@ function App() {
   // 2026-11-22: Purchase Orders -> Materials to Order (supplier, edits, ordered
   // ticks). A plain JSON section; see MaterialOrderTable.
   const [materialOrders,   setMaterialOrders]   = useState(_saved && Array.isArray(_saved.materialOrders) ? _saved.materialOrders : undefined); // undefined until first used: an empty list must not look like a local change and trigger a save on every load
-  const [quoteFollowUps,   setQuoteFollowUps]   = useState(_saved && Array.isArray(_saved.quoteFollowUps) ? _saved.quoteFollowUps : undefined); // 2026-11-27: quote follow-up log (QuoteFollowUpsModal) — undefined until first used, same rule as materialOrders
+  const [quoteFollowUps,   setQuoteFollowUps]   = useState(_saved && Array.isArray(_saved.quoteFollowUps) ? _saved.quoteFollowUps : undefined);
+  // 2026-12-01: Sign Job calculator — material price book + "My rates" (one record). Plain JSON sections; see SignJobCalc. undefined until first use.
+  const [calcMaterials,    setCalcMaterials]    = useState(_saved && Array.isArray(_saved.calcMaterials) ? _saved.calcMaterials : undefined);
+  const [calcSettings,     setCalcSettings]     = useState(_saved && Array.isArray(_saved.calcSettings) ? _saved.calcSettings : undefined); // 2026-11-27: quote follow-up log (QuoteFollowUpsModal) — undefined until first used, same rule as materialOrders
   const [creditNotes,      setCreditNotes]      = useState(_saved ? (_saved.creditNotes||[])         : []);
   // 2026-11-24 CUSTOMER IDENTITY: host for the "change customer" preview/confirm.
   const [custReassignReq, setCustReassignReq] = useState(null);
@@ -33493,7 +34609,7 @@ function App() {
   // All array/object sections stored in platform_state
   const STATE_SECTIONS = ['jobs','inventory','quotes','customers','suppliers','assets',
     'employees','leaveRequests','disciplinary','savedCalcs','purchaseOrders','savedImports',
-    'bankTxns','chartOfAccounts','accInvoices','accBills','completeProducts','payrollRecords','quickRates','proposedProjects','creditNotes','userAccounts','materialOrders','quoteFollowUps'];
+    'bankTxns','chartOfAccounts','accInvoices','accBills','completeProducts','payrollRecords','quickRates','proposedProjects','creditNotes','userAccounts','materialOrders','quoteFollowUps','calcMaterials','calcSettings'];
 
   // Fetch latest state from the backend.
   // 2026-08-20 hardening: the returned object now also carries
@@ -33650,6 +34766,8 @@ function App() {
     if (Array.isArray(dbData.proposedProjects)) setProposedProjects(dbData.proposedProjects);
     if (Array.isArray(dbData.materialOrders))   setMaterialOrders(dbData.materialOrders);
     if (Array.isArray(dbData.quoteFollowUps))   setQuoteFollowUps(dbData.quoteFollowUps);
+    if (Array.isArray(dbData.calcMaterials))    setCalcMaterials(dbData.calcMaterials);
+    if (Array.isArray(dbData.calcSettings))     setCalcSettings(dbData.calcSettings);
     if (Array.isArray(dbData.creditNotes))      setCreditNotes(dbData.creditNotes);
     if (Array.isArray(dbData.userAccounts) && dbData.userAccounts.length) setUserAccounts(dbData.userAccounts);
     if (typeof dbData.logo === 'string')        setLogoDataUrl(dbData.logo);
@@ -33998,6 +35116,17 @@ function App() {
     if (!idsOk) {
       throw new Error(`Cannot safely save "${sectionKey || 'a section'}" — one or more records are missing a stable id, so local and server changes cannot be merged safely. Nothing was saved; please reload and try again.`);
     }
+    // 2026-12-01: the calculators' shared price book and rates are edited by
+    // several people. The union above keeps only records ADDED elsewhere and
+    // lets this browser's (possibly older) copy of every other record win —
+    // tested: user A's price change was silently reverted by user B saving an
+    // edit to a different material. For these two sections only, merge three-way
+    // per record and per field (sj3WayMerge) and REPORT a same-field clash.
+    if (sectionKey === 'calcMaterials' || sectionKey === 'calcSettings') {
+      const m3 = sj3WayMerge(local, remote, knownBefore, sectionKey === 'calcSettings' ? sjSettingsImplicitBase : null);
+      if (m3.conflicts.length) { try { window.dispatchEvent(new CustomEvent('sgr-calc-merge-conflict', { detail: { section: sectionKey, conflicts: m3.conflicts } })); } catch (_) {} }
+      return m3.list;
+    }
     const localIds = new Set(local.map(x => x.id));
     const knownIds = new Set(knownBefore.map(x => x && x.id));
     const addedElsewhere = remote.filter(x => x && !localIds.has(x.id) && !knownIds.has(x.id));
@@ -34151,7 +35280,7 @@ function App() {
       // from a ref at some later, possibly-advanced moment.
       const BACKEND_MERGE_SECTIONS = ['quotes','jobs','customers','suppliers','inventory',
         'accInvoices','accBills','purchaseOrders','quickRates','employees','leaveRequests',
-        'disciplinary','creditNotes','proposedProjects','userAccounts','materialOrders','quoteFollowUps'];
+        'disciplinary','creditNotes','proposedProjects','userAccounts','materialOrders','quoteFollowUps','calcMaterials','calcSettings'];
       payload._deletedIds = {};
       BACKEND_MERGE_SECTIONS.forEach(k=>{
         const baseList = ownBaseline && Array.isArray(ownBaseline[k]) ? ownBaseline[k] : [];
@@ -34351,6 +35480,13 @@ function App() {
     const nextBaseline = (confirmed && confirmed.data) ? confirmed.data : payload;
     if (confirmed && confirmed.revision !== undefined) nextBaseline._serverRevision = confirmed.revision;
     serverBaselineRef.current = nextBaseline;
+    // 2026-12-01: the calculators' price book / rates may have merged in another
+    // user's edits (sj3WayMerge). Apply what was saved back to state so the next
+    // three-way diff does not read their edit as a local change (the partial-save
+    // path above already reconciles every section it sends this way).
+    const _calcRec = {};
+    ['calcMaterials','calcSettings'].forEach(k => { if (changed && changed[k] && Array.isArray(nextBaseline[k]) && JSON.stringify(nextBaseline[k]) !== JSON.stringify(snapshot[k])) _calcRec[k] = nextBaseline[k]; });
+    if (Object.keys(_calcRec).length) applyServerData(_calcRec);
     return true;
   }
 
@@ -34375,10 +35511,25 @@ function App() {
   // writes, so a just-created credit note can never be clobbered by a save that
   // started earlier but happened to finish later.
   const saveQueueRef = useRef(Promise.resolve());
+  // 2026-12-01: a save that changed ONLY the calculators' price book / rates and
+  // was refused because another user saved first (409 stale) is merged again
+  // once on fresh data — sj3WayMerge keeps both edits — instead of leaving the
+  // user's change unsaved. Any other refused save behaves exactly as before.
+  function mergeAndSaveCalcRetry(snapshot, capturedBaseline) {
+    return mergeAndSave(snapshot, capturedBaseline).catch(err => {
+      const c = err && err.conflict;
+      if (!c || (c.type !== 'stale_revision' && c.type !== 'stale_record')) throw err;
+      const base = capturedBaseline !== undefined ? capturedBaseline : serverBaselineRef.current;
+      const ch = base ? locallyChangedSections(snapshot, base) : null;
+      const keys = ch ? Object.keys(ch).filter(k => ch[k]) : [];
+      if (!keys.length || !keys.every(k => k === 'calcMaterials' || k === 'calcSettings')) throw err;
+      return mergeAndSave(snapshot, capturedBaseline);
+    });
+  }
   function enqueueMergeAndSave(snapshot, capturedBaseline) {
     const run = saveQueueRef.current.then(
-      () => mergeAndSave(snapshot, capturedBaseline),
-      () => mergeAndSave(snapshot, capturedBaseline) // previous save in the queue failed — still attempt this one
+      () => mergeAndSaveCalcRetry(snapshot, capturedBaseline),
+      () => mergeAndSaveCalcRetry(snapshot, capturedBaseline) // previous save in the queue failed — still attempt this one
     );
     // Keep the chain alive even if this save throws, so later queued saves aren't blocked.
     saveQueueRef.current = run.catch(() => {});
@@ -34862,7 +36013,7 @@ function App() {
   //    Merges locally-changed sections onto the server baseline before writing,
   //    so two users editing different sections never overwrite each other.
   useEffect(()=>{
-    const snapshot = {v:DATA_VERSION, jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, userAccounts, materialOrders, quoteFollowUps, logo:logoDataUrl, utLogo:utLogoDataUrl, holdingsLogo:holdingsLogoDataUrl, sigOTSmit, savedAt:lastSaved};
+    const snapshot = {v:DATA_VERSION, jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, userAccounts, materialOrders, quoteFollowUps, calcMaterials, calcSettings, logo:logoDataUrl, utLogo:utLogoDataUrl, holdingsLogo:holdingsLogoDataUrl, sigOTSmit, savedAt:lastSaved};
     // Always kept current (even pre-hydration) so it's immediately available
     // the instant hydration completes — purely in-memory, never written
     // anywhere, so this alone can't leak fallback data anywhere.
@@ -34939,7 +36090,7 @@ function App() {
       }
       setTimeout(() => setApiMsg(''), 2500);
     }, 800);
-  }, [jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, userAccounts, materialOrders, quoteFollowUps, logoDataUrl, utLogoDataUrl, sigOTSmit, hydrationStatus]);
+  }, [jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, userAccounts, materialOrders, quoteFollowUps, calcMaterials, calcSettings, logoDataUrl, utLogoDataUrl, sigOTSmit, hydrationStatus]);
 
   // `token` is the backend-issued JWT from POST /api/auth/login (audit
   // finding B1) — stored the same way `user` already was, so a page refresh
@@ -34970,7 +36121,7 @@ function App() {
       });
       // Date-stamped filename so Drive folder shows version order clearly
       const dateTag = now.toISOString().slice(0,10); // e.g. 2026-04-10
-      const payload = JSON.stringify({v:DATA_VERSION, jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, materialOrders, quoteFollowUps, logo:logoDataUrl, utLogo:utLogoDataUrl, savedAt: stamp});
+      const payload = JSON.stringify({v:DATA_VERSION, jobs, inventory, quotes, customers, suppliers, assets, employees, leaveRequests, disciplinary, savedCalcs, purchaseOrders, savedImports, bankTxns, chartOfAccounts, accInvoices, accBills, completeProducts, payrollRecords, quickRates, proposedProjects, creditNotes, materialOrders, quoteFollowUps, calcMaterials, calcSettings, logo:logoDataUrl, utLogo:utLogoDataUrl, savedAt: stamp});
       // outerHTML preserves the original <script type="text/babel"> source intact.
       // outerHTML omits the DOCTYPE; without it the saved file loads in quirks mode,
       // which broke startup. Prepend it so saved files stay in standards mode.
@@ -35191,7 +36342,7 @@ function App() {
     customers:   <CustomersPage   customers={customers} setCustomers={setCustomers} quotes={_cv.quotes} jobs={_cv.jobs} accInvoices={_cv.accInvoices} companies={companies} user={user} logoDataUrl={brandingLogo} onOpenQuote={openQuoteRecord} onOpenInvoice={openManualInvoiceRecord} onOpenJob={openJobRecord} onOpenStatement={openStatementForContact} openCustomerId={openCustomerId} onOpenCustomerHandled={()=>setOpenCustomerId(null)}/>,
     assets:      <AssetsPage      assets={assets} setAssets={setAssets} forceSaveSections={forceSaveSections} companies={companies} employees={employees} suppliers={suppliers}/>,
     jobs:        <JobsPage        jobs={_cv.jobs} setJobs={setJobs} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} user={user} entityFilter={entityFilter} setEntityFilter={setEntityFilter} logoDataUrl={brandingLogo} highlightJobId={highlightJobId} onHighlightCleared={()=>setHighlightJobId(null)} proposedProjects={proposedProjects} setProposedProjects={setProposedProjects} forceSaveSections={forceSaveSections} accInvoices={_cv.accInvoices} customers={customers} onOpenQuote={openQuoteRecord} onOpenInvoice={openJobInvoiceRecord} onOpenJobPayments={openJobPaymentsRecord} onOpenCustomer={openCustomerRecord} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} inventory={inventory} completeProducts={completeProducts}/>,
-    calculators:     <CalculatorsPage savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} inventory={inventory} setInventory={setInventory}/>,
+    calculators:     <CalculatorsPage savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} inventory={inventory} setInventory={setInventory} calcMaterials={calcMaterials} setCalcMaterials={setCalcMaterials} calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>,
     purchase_orders: <PurchaseOrdersPage purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} user={user} jobs={_cv.jobs} quotes={_cv.quotes} inventory={inventory} completeProducts={completeProducts} materialOrders={materialOrders} setMaterialOrders={setMaterialOrders}/>,
     suppliers:   <SuppliersPage   suppliers={suppliers} setSuppliers={setSuppliers}/>,
     inventory:   <InventoryPage   inventory={inventory} setInventory={setInventory} suppliers={suppliers} user={user} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} logoDataUrl={brandingLogo} quickRates={quickRates} setQuickRates={setQuickRates}/>,
