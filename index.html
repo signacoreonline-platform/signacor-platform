@@ -24553,16 +24553,27 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
     setSavedCalcs(prev=>prev.filter(c=>c.id!==id));
   }
 
+  // ↺ Reset: clear the project name, every item and the markup; the product number
+  // goes back to the next free one. Saved calculations and Complete Products are kept.
+  function resetCalc() {
+    const hasWork = items.length>0 || projectName.trim() || productNum || markup!==35;
+    if(hasWork && !window.confirm('Reset this calculation? Every field is cleared so you can start again.\n\nSaved calculations and Complete Products are kept.')) return;
+    setProjectName(''); setProductNum(null); setMarkup(35); setItems([]);
+    setExpanded(new Set(['backboard'])); setSelPreset({}); setSelStock({}); setShowSaveAsProduct(false);
+    setSavedMsg('Calculation reset — all fields cleared'); setTimeout(()=>setSavedMsg(''),3000);
+  }
+
   return (
     <div>
       {/* Header / project info */}
       <div className="bg-white border border-gray-200 rounded-2xl p-4 mb-4 shadow-sm">
         <div className="flex items-center gap-3 mb-3">
           <div className="w-9 h-9 bg-brand-500 rounded-xl flex items-center justify-center text-white text-lg flex-shrink-0">🏷</div>
-          <div>
+          <div className="flex-1">
             <h2 className="font-black text-gray-900 text-base">Signage Cost Calculator</h2>
             <p className="text-xs text-gray-400">Build up sign cost component by component — all unit costs ex VAT</p>
           </div>
+          <button onClick={resetCalc} title="Clear every field and start this calculation again (saved calculations are kept)" className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-red-200 text-red-600 hover:bg-red-50 whitespace-nowrap">↺ Reset</button>
         </div>
         <div className="grid grid-cols-2 gap-3">
           <div>
@@ -26404,9 +26415,15 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
     setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const ov = { ...(cur.overrides||{}) }; const inner = { ...(ov[v.id]||{}) }; delete inner[p.id]; ov[v.id] = inner; return sjUpsertSetting(prev, { ...cur, overrides: ov, updatedAt:new Date().toISOString() }); });
   }
 
-  function newJob(){
-    if(!window.confirm('Start a new estimate? The current one is cleared (saved estimates are kept).')) return;
+  // ↺ Reset: every field back to a fresh, empty calculator. Saved estimates, materials,
+  // rates and My vehicles are kept — only what is on screen is cleared.
+  function resetCalc(){
+    const hasWork = jobName.trim() || clientRef.trim() || editingId || lines.some(l=>sjNum(l.w)>0||sjNum(l.h)>0||String(l.desc||'').trim())
+      || JSON.stringify(job)!==JSON.stringify(sjBlankJob(kind)) || (kind==='vehicle' && (veh.lookup || veh.vehicleId!=='car' || veh.pkg!=='full'));
+    if(hasWork && !window.confirm('Reset this calculation? Every field is cleared so you can start again.\n\nSaved estimates, materials and rates are kept.')) return;
     setJobName(''); setClientRef(''); setLines([sjBlankLine()]); setJob(sjBlankJob(kind)); setSnapMats({}); setEditingId(null);
+    setQuoteMode('spread'); setVeh({ vehicleId:'car', pkg:'full' }); setCompareLine(null);
+    flash('Calculation reset — all fields cleared');
   }
   function buildCalc(asNew){
     const used = {};
@@ -26506,7 +26523,7 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
                   <input value={clientRef} onChange={e=>setClientRef(e.target.value)} placeholder="Client name" className="w-full border border-gray-200 rounded-lg px-3 py-2 text-sm"/></div>
                 <div className="flex gap-2">
                   <button onClick={()=>setShowSaved(true)} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300 whitespace-nowrap">📂 Saved ({mySaved.length})</button>
-                  <button onClick={newJob} className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">＋ New</button>
+                  <button onClick={resetCalc} title="Clear every field and start this calculation again (saved estimates are kept)" className="rounded-xl px-3 py-2 text-xs font-bold bg-white border border-red-200 text-red-600 hover:bg-red-50 whitespace-nowrap">↺ Reset</button>
                 </div>
               </div>
               {editingCalc && <p className="text-xs text-blue-700 mt-2">Editing saved estimate <strong>{editingCalc.num}</strong> — “Update” overwrites it, “Save as new” keeps both.</p>}
