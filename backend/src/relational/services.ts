@@ -2275,6 +2275,11 @@ async function jobInvoiceTx(jobId: number, mode: JobInvoiceMode): Promise<JobInv
       };
     }
 
+    // 2026-12-01: a job whose cancelled invoice was replaced on another
+    // document is not billable again (see findCancelledReplacementBlockTx).
+    // Before the reservation, so a refusal never consumes a number.
+    await assertNotCancelledAndReplacedTx(client, 'job', job);
+
     const invoiceNumber = await reserveDocumentNumberWithClient(client, job.company_code, 'invoice');
 
     const lineItemsRes = await client.query('SELECT * FROM rel_job_line_items WHERE job_id = $1 ORDER BY line_index', [jobId]);
@@ -2975,6 +2980,106 @@ async function linkCancelledInvoiceReplacementsTx(
   );
 }
 
+/** ── NOT BILLABLE AGAIN: CANCELLED AND REPLACED ELSEWHERE (2026-12-01) ─────
+ *  Cancelling an invoice releases its job/quote so the work can be invoiced
+ *  again — right when that same job/quote is re-billed (INV-00219 → INV-00223
+ *  → INV-00231 on SNS-00236 / SQ-00304). But when the cancellation RECORDS a
+ *  replacement that was raised on a different document (INV-00064 on SNS-00050
+ *  / SQ-00052, replaced by INV-00065 on SNS-00090 / SQ-00107), minting a new
+ *  invoice for the released job or quote would bill the same work twice.
+ *
+ *  Uses only the existing cancellation records (status 'void',
+ *  legacy_data.cancelledByAdmin, originalJobId/originalJobNum or
+ *  originalQuoteId/originalQuoteNum, replacedBy — the marker cancelInvoice and
+ *  record-cancelled-invoice.ts write). Same company only. A replacement that is
+ *  itself a cancelled record of this same job/quote does not count (A → B on
+ *  one job, then B cancelled without a replacement, re-opens the job), and a
+ *  cancellation with no replacement never blocks — the normal
+ *  cancel-then-re-invoice workflow is unchanged.
+ *
+ *  Called by the shared writers ONLY on the branch that would mint a new
+ *  invoice, BEFORE any number is reserved or row written: a refusal leaves the
+ *  job, the quote, every invoice record and the counters untouched. Adopting an
+ *  invoice that already exists for the job/quote (the reuse branches) is not
+ *  new billing and is not affected. Covers "Create Invoice" (create-invoice),
+ *  Completed → auto-invoice (ensure-invoice), Sally's POST
+ *  /write/jobs/:id/invoice (ensureInvoiceForJob) and both quote-invoicing
+ *  routes (create-invoice / finalize-proforma). */
+export interface CancelledReplacementBlock { invoiceId: number; invoiceNumber: string; replacedBy: string; replacementJobNum: string | null }
+type BlockSubject = { id: number | string; company_code: string | null; job_number?: string | null; quote_number?: string | null };
+
+/** The rule itself, on rows already loaded — shared by the server guard below
+ *  and the read-only diagnose-reinvoice-guard.ts, so both decide identically.
+ *  `rows` may contain any rel_invoices rows; only the void, Cancelled-by-Admin
+ *  records of this job/quote's company that name this job/quote count. */
+export function pickCancelledReplacementBlock(
+  rows: Array<{ id: number | string; invoice_number: string; company_code?: string | null; status?: string | null; legacy_data: any }>,
+  kind: 'job' | 'quote',
+  row: BlockSubject
+): CancelledReplacementBlock | null {
+  const company = row.company_code == null ? null : String(row.company_code);
+  if (company === null) return null;
+  const U = (v: unknown) => String(v ?? '').trim().toUpperCase();
+  const idKey = kind === 'job' ? 'originalJobId' : 'originalQuoteId';
+  const numKey = kind === 'job' ? 'originalJobNum' : 'originalQuoteNum';
+  const num = U(kind === 'job' ? row.job_number : row.quote_number);
+  const mine = rows.filter((r) => {
+    const lg = (r.legacy_data && typeof r.legacy_data === 'object') ? r.legacy_data : {};
+    return String(r.company_code ?? '') === company && String(r.status ?? '') === 'void'
+      && String(lg.cancelledByAdmin ?? '') === 'true'
+      && ((lg[idKey] != null && String(lg[idKey]) === String(row.id)) || (num !== '' && U(lg[numKey]) === num));
+  }).sort((a, b) => Number(a.id) - Number(b.id));
+  const cancelledHere = new Set(mine.map((r) => U(r.invoice_number)));
+  const blockers = mine.filter((r) => {
+    const rep = U(r.legacy_data.replacedBy);
+    return rep !== '' && rep !== U(r.invoice_number) && !cancelledHere.has(rep);
+  });
+  if (!blockers.length) return null;
+  const b: any = blockers[blockers.length - 1];
+  return {
+    invoiceId: Number(b.id), invoiceNumber: String(b.invoice_number), replacedBy: String(b.legacy_data.replacedBy).trim(),
+    replacementJobNum: b.legacy_data.replacementJobNum ? String(b.legacy_data.replacementJobNum) : null,
+  };
+}
+
+export async function findCancelledReplacementBlockTx(
+  client: PoolClient,
+  kind: 'job' | 'quote',
+  row: BlockSubject
+): Promise<CancelledReplacementBlock | null> {
+  const company = row.company_code == null ? null : String(row.company_code);
+  if (company === null) return null;
+  const idKey = kind === 'job' ? 'originalJobId' : 'originalQuoteId';
+  const numKey = kind === 'job' ? 'originalJobNum' : 'originalQuoteNum';
+  const num = String((kind === 'job' ? row.job_number : row.quote_number) ?? '').trim().toUpperCase();
+  const res = await client.query(
+    `SELECT id, invoice_number, company_code, status, legacy_data FROM rel_invoices
+      WHERE company_code = $1
+        AND status = 'void'
+        AND COALESCE(legacy_data->>'cancelledByAdmin', '') = 'true'
+        AND ( legacy_data->>'${idKey}' = $2::text
+              OR ($3::text <> '' AND UPPER(BTRIM(COALESCE(legacy_data->>'${numKey}', ''))) = $3::text) )
+      ORDER BY id`,
+    [company, String(row.id), num]
+  );
+  return pickCancelledReplacementBlock(res.rows, kind, row);
+}
+
+async function assertNotCancelledAndReplacedTx(
+  client: PoolClient,
+  kind: 'job' | 'quote',
+  row: BlockSubject
+): Promise<void> {
+  const b = await findCancelledReplacementBlockTx(client, kind, row);
+  if (!b) return;
+  const label = kind === 'job' ? `Job ${row.job_number ?? row.id}` : `Quote ${row.quote_number ?? row.id}`;
+  throw new BusinessRuleError(
+    `${label} cannot be invoiced again: its invoice ${b.invoiceNumber} was cancelled by Admin and replaced by ` +
+    `${b.replacedBy}${b.replacementJobNum ? ` (job ${b.replacementJobNum})` : ''}, so this work is already billed. ` +
+    `Nothing was created and no invoice number was used.`
+  );
+}
+
 // ── QUOTE -> INVOICE (shared writer for BOTH quote-invoicing workflows) ────
 // 2026-08-25 — DIRECT-INVOICE-FROM-QUOTE REPAIR.
 //
@@ -3070,6 +3175,11 @@ async function createInvoiceFromQuoteTx(
       };
     }
   }
+
+  // 2026-12-01: a quote whose cancelled invoice was replaced on another
+  // document is not billable again (see findCancelledReplacementBlockTx).
+  // Before any reservation or PRO consumption; reuse above is unaffected.
+  await assertNotCancelledAndReplacedTx(client, 'quote', quote);
 
   // HISTORICAL PIECES PROTECTION (2026-08-25). Resolved BEFORE a number is
   // reserved or the PRO reservation is consumed, so a refusal never touches
