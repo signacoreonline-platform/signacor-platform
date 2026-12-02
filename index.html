@@ -1982,7 +1982,15 @@ function sgrMaterialList(breakdown){
   const other = ok && Array.isArray(ml.other)
     ? ml.other.filter(o=>o&&typeof o==='object'&&String(o.material||'').trim()).map((o,i)=>({
         id:o.id||('o'+i), material:String(o.material||'').trim(), size:String(o.size||'').trim(),
-        qty:parseFloat(o.qty)>0?parseFloat(o.qty):0, amount:String(o.amount||'').trim() }))
+        qty:parseFloat(o.qty)>0?parseFloat(o.qty):0, amount:String(o.amount||'').trim(),
+        // 2026-12-02 Bill of Materials: a row that came from a Stock item keeps
+        // its link (stockId, sku), its count unit and the exact quantity the
+        // BOM worked out (use) — see sgrBomRowToMaterial / sgrBomRowValue.
+        ...(o.stockId!==undefined&&o.stockId!==null&&o.stockId!=='' ? { stockId:String(o.stockId) } : {}),
+        ...(o.sku ? { sku:String(o.sku) } : {}),
+        ...(o.unit ? { unit:String(o.unit) } : {}),
+        ...(parseFloat(o.use)>0 ? { use:parseFloat(o.use) } : {}),
+        ...(parseFloat(o.net)>0 ? { net:parseFloat(o.net) } : {}) }))
     : [];
   return { v:1, rollW, qty, other };
 }
@@ -2142,6 +2150,17 @@ function sgrMaterialKinds(text){
 }
 function sgrAutoMaterialList(lines, ctx){
   ctx=ctx||{};
+  // 2026-12-02: with a Bill of Materials setup (ctx.bom — only passed for jobs
+  // whose quote is dated SGR_BOM_START or later), lines covered by a recipe,
+  // a Stock-linked Complete Product or a Stock item sold as is become exact
+  // Stock rows; only the remaining lines go through the rules below.
+  if(ctx.bom){
+    const b=sgrBomForLines(lines, ctx.bom, ctx.completeProducts);
+    const base=sgrAutoMaterialList(b.uncovered, { ...ctx, bom:null });
+    const out=b.rows.length ? sgrMaterialList({ [SGR_MATERIAL_LIST_KEY]: { rollW:base.rollW, qty:base.qty, other:[...b.rows.map(sgrBomRowToMaterial), ...base.other] } }) : base;
+    out.bom={ covered:b.covered.length, uncovered:b.uncovered, rows:b.rows };
+    return out;
+  }
   const rollW=parseFloat(ctx.rollW)>0?parseFloat(ctx.rollW):SGR_MATERIAL_ROLL_W;
   const W=rollW*1000;
   const inv=Array.isArray(ctx.inventory)?ctx.inventory:[];
@@ -2249,10 +2268,336 @@ function sgrJobMaterialList(job, ctx){
   if(job && job.breakdown && typeof job.breakdown==='object' && job.breakdown[SGR_MATERIAL_LIST_KEY]) return sgrMaterialList(job.breakdown);
   const q = job && job.quoteNum ? resolveQuoteForJob(job, ctx.quotes||[]) : null;
   const lines = job && (job.lines||[]).length ? job.lines : ((q && q.lines) || []);
-  return sgrAutoMaterialList(lines, { inventory:ctx.inventory, completeProducts:ctx.completeProducts, rollW:SGR_MATERIAL_ROLL_W });
+  const bom = ctx.calcSettings!==undefined && sgrBomJobApplies(job, q) ? sgrBomSetup(ctx.calcSettings, ctx.inventory) : null;
+  return sgrAutoMaterialList(lines, { inventory:ctx.inventory, completeProducts:ctx.completeProducts, rollW:SGR_MATERIAL_ROLL_W, bom });
 }
 // Same list? (ids ignored) — used to tell an edited list from the automatic one.
 function sgrMaterialListSig(ml){ return JSON.stringify([ml.rollW, ml.qty, ml.other.map(o=>[o.material,o.size,o.qty,o.amount])]); }
+
+/* ═══════════════════════════════════════════════════════════
+   BILL OF MATERIALS (2026-12-02) — quote → job material list from recipes
+   The new quoting method (quotes dated 1 Dec 2026 onwards):
+   • Inventory items in category "Stock" are what is BOUGHT (full sheets,
+     rolls, lengths, each). Each gets a size — read from its name, editable
+     in Inventory → 🧾 Bill of Materials.
+   • A selling item (what goes on a quote, e.g. "Full colour print … per m²")
+     gets a RECIPE: the Stock materials one unit of it uses, plus waste %.
+   • A quote line that picks that item (or a Complete Product whose
+     components were picked from Stock, or a Stock item sold as is) then
+     feeds the job's Material List with the exact Stock item, worked out on
+     the real sheet / roll size, and its cost at Stock cost price.
+   STORAGE: records inside the existing platform_state `calcSettings` array
+   (ids 'bom-settings', 'bom-spec:<item id>', 'bom-recipe:<item id>'), so they
+   save through the same three-way merge as the calculators' rates — no
+   backend or database change. Lines not covered by a recipe, and every job
+   whose quote is dated before SGR_BOM_START, keep the 2026-11-22 automatic
+   list exactly as before (so Materials to Order ticks on older jobs stay put).
+═══════════════════════════════════════════════════════════ */
+const SGR_BOM_START = '2026-12-01';
+const SGR_BOM_SETTINGS_ID = 'bom-settings';
+const SGR_BOM_SPEC_PREFIX = 'bom-spec:';
+const SGR_BOM_RECIPE_PREFIX = 'bom-recipe:';
+const SGR_BOM_DEFAULT_WASTE = { sheet:10, roll:5, other:0 };
+const SGR_BOM_KINDS = [
+  { k:'sheet',  label:'Sheet' },
+  { k:'roll',   label:'Roll — bought by the roll' },
+  { k:'rollm',  label:'Roll — bought per metre' },
+  { k:'length', label:'Length / bar' },
+  { k:'each',   label:'Each' },
+];
+const SGR_BOM_SERVICE_CAT_RE = /tools|equipment|labou?r|services?|machining|fabrication|installation/i;
+function sgrBomIsStock(item){ return !!item && item.active!==false && String(item.cat||item.category||'').trim().toLowerCase()==='stock'; }
+function sgrBomIsServiceItem(item){ return !!item && SGR_BOM_SERVICE_CAT_RE.test(String(item.cat||item.category||'')); }
+function sgrBomR2(n){ return Math.round((parseFloat(n)||0)*100)/100; }
+
+// Size of a Stock item read from its name, e.g.
+//   "CBOND White Gloss/Raw 0.3/3mm 1500mm x 3050mm"          -> sheet 1500 × 3050
+//   "GRAFIPRINT P22P … - 50M, 1600MM WIDE"                    -> roll 1600 mm × 50 m
+//   "GRAFITACK 1106 BLACK MATT 1220MM - PER M" (m (linear))   -> roll bought per metre, 1220 mm
+//   "25MM SQUARE TUBE 1.2MM - 6M"                             -> 6 m lengths
+// Anything it cannot read is returned with `missing:true` for the user to fill in.
+function sgrBomParseSpec(item){
+  const name = String(item && item.name || ''), t = ' '+name.toUpperCase()+' ';
+  const unit = String(item && item.unit || '').trim().toLowerCase();
+  const wide = t.match(/(\d{3,4})\s*(?:MM)?\s*WIDE/);
+  const lenM = t.match(/(?:^|[^\d.,])(\d+(?:[.,]\d+)?)\s*M(?![A-Z²2])/);
+  const perM = /\bPER\s+(?:M|METRE|METER|LM)\b/.test(t) || (/^m(\s|$|\()/.test(unit) && !lenM);
+  const mmW = t.match(/(?:^|[^\d.,])(\d{3,4})\s*MM(?![A-Z])/);
+  const sheet = t.match(/(\d{3,4}(?:[.,]\d+)?)\s*(?:MM)?\s*[X×]\s*(\d{3,4}(?:[.,]\d+)?)\s*(?:MM)?/);
+  const sheetM = t.match(/(\d(?:[.,]\d+)?)\s*[X×]\s*(\d(?:[.,]\d+)?)\s*M(?![A-Z])/);
+  const num = s => parseFloat(String(s).replace(',','.'));
+  if(wide){
+    const w = num(wide[1]);
+    if(/\bPER\s+(?:M|METRE|METER|LM)\b/.test(t) || (!lenM && /^m/.test(unit))) return { kind:'rollm', widthMm:w, usableMm:w, parsed:true };
+    return { kind:'roll', widthMm:w, usableMm:w, lengthM: lenM ? num(lenM[1]) : 0, parsed:true, missing: !lenM };
+  }
+  if(perM && !sheet && mmW && +mmW[1]>=300 && +mmW[1]<=3200) return { kind:'rollm', widthMm:+mmW[1], usableMm:+mmW[1], parsed:true };
+  if(sheet) return { kind:'sheet', w:num(sheet[1]), h:num(sheet[2]), parsed:true };
+  if(sheetM) return { kind:'sheet', w:Math.round(num(sheetM[1])*1000), h:Math.round(num(sheetM[2])*1000), parsed:true };
+  if(unit==='sheet' || unit==='sheets' || /\bSHEET\b|\bSHT\b|\bBOARD\b/.test(t)) return { kind:'sheet', w:0, h:0, parsed:true, missing:true };
+  if(unit==='roll' || unit==='rolls' || /\bROLL\b/.test(t)) return { kind:'roll', widthMm:0, usableMm:0, lengthM:0, parsed:true, missing:true };
+  if(lenM && (/^m/.test(unit) || /TUBE|PROFILE|BAR\b|EXTRUSION|ANGLE|CHANNEL|ROD\b/.test(t))) return { kind:'length', lengthM:num(lenM[1]), priceIs:'length', parsed:true };
+  if(perM) return { kind:'length', lengthM:1, priceIs:'m', parsed:true };
+  return { kind:'each', parsed:true };
+}
+// The size in use: the one saved in Inventory → Bill of Materials, else the one read from the name.
+function sgrBomEffectiveSpec(item, saved){
+  const p = sgrBomParseSpec(item);
+  if(!saved || !saved.kind) return p;
+  const s = { kind:saved.kind, parsed:false };
+  ['w','h','widthMm','usableMm','lengthM'].forEach(k=>{ const v=parseFloat(saved[k]); if(v>0) s[k]=v; });
+  if(saved.priceIs) s.priceIs = saved.priceIs;
+  return s;
+}
+// Everything the engine needs, built once per calcSettings / inventory change.
+const _sgrBomCache = { cs:null, inv:null, val:null };
+function sgrBomSetup(calcSettings, inventory){
+  if(_sgrBomCache.val && _sgrBomCache.cs===calcSettings && _sgrBomCache.inv===inventory) return _sgrBomCache.val;
+  const cs = Array.isArray(calcSettings) ? calcSettings : [], inv = Array.isArray(inventory) ? inventory : [];
+  const byId = new Map(); inv.forEach(i=>{ if(i && i.id!==undefined && i.id!==null) byId.set(String(i.id), i); });
+  const saved = new Map(), recipes = new Map(); let settings = null;
+  cs.forEach(r=>{
+    if(!r || typeof r.id!=='string') return;
+    if(r.id===SGR_BOM_SETTINGS_ID) settings = r;
+    else if(r.id.indexOf(SGR_BOM_SPEC_PREFIX)===0) saved.set(r.id.slice(SGR_BOM_SPEC_PREFIX.length), r);
+    else if(r.id.indexOf(SGR_BOM_RECIPE_PREFIX)===0) recipes.set(r.id.slice(SGR_BOM_RECIPE_PREFIX.length), r);
+  });
+  const specs = new Map();
+  inv.forEach(i=>{ if(sgrBomIsStock(i)) specs.set(String(i.id), sgrBomEffectiveSpec(i, saved.get(String(i.id)))); });
+  const w = settings && settings.waste && typeof settings.waste==='object' ? settings.waste : {};
+  const waste = {}; Object.keys(SGR_BOM_DEFAULT_WASTE).forEach(k=>{ const v=parseFloat(w[k]); waste[k] = v>=0 ? v : SGR_BOM_DEFAULT_WASTE[k]; });
+  const val = { byId, specs, recipes, savedSpecs:saved, settings, waste };
+  _sgrBomCache.cs = calcSettings; _sgrBomCache.inv = inventory; _sgrBomCache.val = val;
+  return val;
+}
+// Units and prices of one Stock item. `buy` is the unit it is counted in on
+// the Material List (sheets, m of roll, lengths, each); `use` is the unit a
+// recipe measures it in (m² for sheets and rolls, m for lengths, each).
+function sgrBomUnitInfo(item, spec){
+  const cost = parseFloat(item && item.cost)||0, sell = parseFloat(item && item.sell)||0;
+  const k = spec && spec.kind;
+  if(k==='sheet'){
+    const w=parseFloat(spec.w)||0, h=parseFloat(spec.h)||0, area=w*h/1e6;
+    return { kind:k, use:'m²', buy:'sheets', w, h, area, ok:area>0, buyCost:cost, buySell:sell,
+      useCost: area>0?cost/area:0, useSell: area>0?sell/area:0, size: area>0 ? w+' × '+h+' mm sheet' : 'Sheet — size needed' };
+  }
+  if(k==='roll' || k==='rollm'){
+    const W=parseFloat(spec.widthMm)||0, U=parseFloat(spec.usableMm)>0 ? Math.min(parseFloat(spec.usableMm), W||Infinity) : W, L=parseFloat(spec.lengthM)||0;
+    const perM = k==='rollm' ? cost : (L>0?cost/L:0), perMs = k==='rollm' ? sell : (L>0?sell/L:0);
+    return { kind:k, use:'m²', buy:'m', widthMm:W, usableMm:U, lengthM:L, ok: W>0 && U>0 && (k==='rollm' || L>0), buyCost:perM, buySell:perMs,
+      useCost: W>0?perM/(W/1000):0, useSell: W>0?perMs/(W/1000):0,
+      size: W>0 ? 'Roll '+W+' mm'+(k==='roll'&&L>0?' × '+sgrMatNum(L)+' m':'')+(k==='rollm'?' · per m':'') : 'Roll — width needed' };
+  }
+  if(k==='length'){
+    const L=parseFloat(spec.lengthM)||0, perLen = spec.priceIs==='m' ? cost*L : cost, perLenS = spec.priceIs==='m' ? sell*L : sell;
+    return { kind:k, use:'m', buy:'lengths', lengthM:L, ok:L>0, buyCost:perLen, buySell:perLenS,
+      useCost: L>0?perLen/L:0, useSell: L>0?perLenS/L:0, size: L>0 ? sgrMatNum(L)+' m lengths' : 'Length needed' };
+  }
+  return { kind:'each', use:'each', buy:'each', ok:true, buyCost:cost, buySell:sell, useCost:cost, useSell:sell, size:'Each' };
+}
+function sgrBomStockInfo(setup, stockId){
+  const id = String(stockId), item = setup.byId.get(id);
+  if(!item || !sgrBomIsStock(item)) return null;
+  const spec = setup.specs.get(id) || sgrBomParseSpec(item);
+  return { id, item, spec, info: sgrBomUnitInfo(item, spec) };
+}
+function sgrBomWastePct(setup, info, override){
+  const o = parseFloat(override);
+  if(override!==undefined && override!==null && String(override).trim()!=='' && o>=0) return o;
+  return info.kind==='sheet' ? setup.waste.sheet : (info.kind==='roll'||info.kind==='rollm') ? setup.waste.roll : setup.waste.other;
+}
+// A recipe's usable lines (Stock item still in "Stock", amount > 0).
+function sgrBomRecipeLines(setup, itemId){
+  const r = itemId===undefined||itemId===null||itemId==='' ? null : setup.recipes.get(String(itemId));
+  if(!r || !Array.isArray(r.lines)) return [];
+  return r.lines.filter(x=>x && parseFloat(x.amount)>0 && sgrBomStockInfo(setup, x.stockId));
+}
+// One quote / job line, measured.
+function sgrBomMeasure(l){
+  const pq = parseFloat(l && l.pQty); const pcsRaw = pq>0 ? pq : 1;
+  const u = String(l && l.unit || '').trim().toLowerCase();
+  const isArea = u==='m²'||u==='m2'||u==='sqm';
+  const a = isArea?(parseFloat(l.sqmL)||0):0, b = isArea?(parseFloat(l.sqmW)||0):0;
+  return { pcs: Math.max(1, Math.ceil(pcsRaw)), a, b, dims: a>0&&b>0, units: (parseFloat(l && l.qty)||0)*pcsRaw, unit:u, isArea };
+}
+// A quantity in some unit, turned into what this Stock item needs.
+function sgrBomNeedFromUnit(info, qty, unit){
+  const u = String(unit||'').trim().toLowerCase(), q = parseFloat(qty)||0, n = {};
+  if(!(q>0)) return n;
+  if(u==='m²'||u==='m2'||u==='sqm'){ if(info.use==='m²') n.area=q; else if(info.use==='m') n.m=q; else n.cnt=q; return n; }
+  if(u==='m'||u==='lm'||u==='m (linear)'||u.indexOf('m (')===0||u==='metre'||u==='meter'){
+    if(info.kind==='roll'||info.kind==='rollm') n.area=q*info.widthMm/1000; else if(info.kind==='length') n.m=q; else if(info.kind==='sheet') n.area=q; else n.cnt=q; return n;
+  }
+  if(info.kind==='sheet') n.area=q*info.area;
+  else if(info.kind==='roll') n.area=q*info.lengthM*info.widthMm/1000;
+  else if(info.kind==='rollm') n.area=q*info.widthMm/1000;
+  else if(info.kind==='length') n.m=q*info.lengthM;
+  else n.cnt=q;
+  return n;
+}
+function sgrBomAcc(acc, si, order){
+  let e = acc.get(si.id);
+  if(!e){ e = { si, frac:0, rollMm:0, lenM:0, cnt:0, net:0, oversize:false, order }; acc.set(si.id, e); }
+  return e;
+}
+// Loose need (no piece size): area in m², m or count, with waste.
+function sgrBomAddLoose(e, n, wPct){
+  const f = 1 + (wPct||0)/100, info = e.si.info;
+  if(n.area>0){
+    e.net += n.area;
+    if(info.kind==='sheet') e.frac += info.area>0 ? n.area*f/info.area : 0;
+    else if(info.kind==='roll'||info.kind==='rollm') e.rollMm += info.usableMm>0 ? n.area*f/(info.usableMm/1000)*1000 : 0;
+    else if(info.kind==='length') e.lenM += n.area*f; else e.cnt += n.area*f;
+  }
+  if(n.m>0){ if(info.kind==='length') e.lenM += n.m*f; else if(info.kind==='roll'||info.kind==='rollm') e.rollMm += n.m*f*1000; else e.cnt += n.m*f; }
+  if(n.cnt>0) e.cnt += n.cnt*f;
+}
+// Whole pieces a × b mm, n off: nested on the real sheet / across the real roll.
+function sgrBomAddPieces(e, a, b, n, wPct){
+  const info = e.si.info, area = a*b*n/1e6;
+  e.net += area;
+  if(info.kind==='sheet'){
+    const W=info.w, H=info.h;
+    const per = Math.max(Math.floor(W/a)*Math.floor(H/b), Math.floor(W/b)*Math.floor(H/a));
+    if(per>0) e.frac += n/per;
+    else { e.frac += info.area>0 ? area*(1+(wPct||0)/100)/info.area : 0; e.oversize = true; }
+  } else if(info.kind==='roll'||info.kind==='rollm'){
+    if(Math.min(a,b) > info.usableMm) e.oversize = true;
+    e.rollMm += sgrRollMmForPieces(a, b, n, info.usableMm) * (1+(wPct||0)/100);
+  }
+}
+// The Bill of Materials for a list of quote / job lines.
+//   rows      — one per Stock item, in first-use order
+//   covered   — lines that are on the BOM; uncovered — lines that are not
+function sgrBomForLines(lines, setup, completeProducts){
+  const acc = new Map(), covered = [], uncovered = [];
+  const cps = Array.isArray(completeProducts) ? completeProducts : [];
+  let order = 0;
+  (Array.isArray(lines)?lines:[]).forEach(l=>{
+    if(!l || !(String(l.desc||'').trim() || parseFloat(l.unitPrice))) return;
+    const m = sgrBomMeasure(l);
+    let used = false;
+    // (1) a Complete Product whose components were picked from Stock
+    const cp = (l.cpId!==undefined && l.cpId!==null && l.cpId!=='') ? cps.find(c=>c && String(c.id)===String(l.cpId)) : null;
+    if(cp && Array.isArray(cp.items)){
+      cp.items.forEach(it=>{
+        const si = it && it.invItemId!==undefined && it.invItemId!==null ? sgrBomStockInfo(setup, it.invItemId) : null;
+        if(!si || !si.info.ok) return;
+        used = true;
+        sgrBomAddLoose(sgrBomAcc(acc, si, order++), sgrBomNeedFromUnit(si.info, (parseFloat(it.qty)||0)*m.units, it.unit), sgrBomWastePct(setup, si.info));
+      });
+    }
+    // (2) a selling item with a recipe
+    if(!used && !cp){
+      const rl = sgrBomRecipeLines(setup, l.itemId);
+      rl.forEach(x=>{
+        const si = sgrBomStockInfo(setup, x.stockId);
+        if(!si.info.ok){ sgrBomAcc(acc, si, order++); used = true; return; }
+        const A = parseFloat(x.amount)||0, wPct = sgrBomWastePct(setup, si.info, x.waste), e = sgrBomAcc(acc, si, order++);
+        used = true;
+        const areaBasis = x.basis!=='qty' && si.info.use==='m²';
+        if(areaBasis && m.dims && A>=1 && Math.abs(A-Math.round(A))<1e-9) sgrBomAddPieces(e, m.a, m.b, m.pcs*Math.round(A), wPct);
+        else if(areaBasis) sgrBomAddLoose(e, { area: (m.dims ? m.a*m.b*m.pcs/1e6 : m.units)*A }, wPct);
+        else sgrBomAddLoose(e, sgrBomNeedFromUnit(si.info, m.units*A, si.info.use==='m²'?'m²':si.info.use==='m'?'m':'each'), wPct);
+      });
+      // (3) a Stock item sold as it is (a sheet, a roll, metres of vinyl …)
+      if(!rl.length){
+        const si = (l.itemId!==undefined && l.itemId!==null && l.itemId!=='') ? sgrBomStockInfo(setup, l.itemId) : null;
+        if(si){
+          used = true;
+          const e = sgrBomAcc(acc, si, order++);
+          if(si.info.ok){
+            if(m.dims && si.info.use==='m²') sgrBomAddPieces(e, m.a, m.b, m.pcs, 0);
+            else sgrBomAddLoose(e, sgrBomNeedFromUnit(si.info, m.units, l.unit || si.item.unit), 0);
+          }
+        }
+      }
+    }
+    (used ? covered : uncovered).push(l);
+  });
+  const rows = [...acc.values()].sort((x,y)=>x.order-y.order).map(e=>{
+    const info = e.si.info, item = e.si.item;
+    const base = { stockId:e.si.id, sku:item.sku||'', material:String(item.name||'').trim()||('Item '+e.si.id), size:info.size, unit:info.buy, net:sgrBomR2(e.net), oversize:e.oversize, needsSize:!info.ok };
+    if(!info.ok) return { ...base, qty:0, use:0, amount:'' };
+    if(info.kind==='sheet'){ const q=Math.ceil(e.frac-1e-9); return { ...base, qty:q, use:e.frac, amount: sgrMatNum(q*info.area)+' m²' }; }
+    if(info.kind==='roll'||info.kind==='rollm'){ const q=Math.ceil(e.rollMm/100-1e-9)/10; return { ...base, qty:q, use:e.rollMm/1000, amount: sgrMatNum(q*info.widthMm/1000)+' m²' }; }
+    if(info.kind==='length'){ const u=info.lengthM>0?e.lenM/info.lengthM:0, q=Math.ceil(u-1e-9); return { ...base, qty:q, use:u, amount: sgrMatNum(e.lenM)+' m' }; }
+    const q = Math.ceil(e.cnt-1e-9); return { ...base, qty:q, use:e.cnt, amount: sgrMatNum(q)+' units' };
+  });
+  return { rows, covered, uncovered };
+}
+// "Sq m / Unit" text for a quantity typed by hand on a Stock row.
+function sgrBomAmountForQty(info, qty){
+  const q=parseFloat(qty)||0;
+  if(!(q>0) || !info) return '';
+  if(info.kind==='sheet') return info.area>0 ? sgrMatNum(q*info.area)+' m²' : '';
+  if(info.kind==='roll'||info.kind==='rollm') return info.widthMm>0 ? sgrMatNum(q*info.widthMm/1000)+' m²' : '';
+  if(info.kind==='length') return info.lengthM>0 ? sgrMatNum(q*info.lengthM)+' m' : '';
+  return sgrMatNum(q)+' units';
+}
+// A BOM row as a Material List "other" row (sgrMaterialList keeps the extra fields).
+function sgrBomRowToMaterial(r){
+  const o = { id:'b:'+r.stockId, material:r.material, size:r.size, qty:sgrBomR2(r.qty), amount:r.amount, stockId:r.stockId, sku:r.sku, unit:r.unit };
+  if(r.use>0) o.use = Math.round(r.use*10000)/10000;
+  if(r.net>0) o.net = r.net;
+  return o;
+}
+// Cost and sell value of one Material List row that came from Stock (null otherwise).
+// Uses the exact quantity the BOM worked out (part sheets, exact metres); a
+// quantity typed by hand is costed as typed.
+function sgrBomRowValue(o, setup){
+  if(!o || !o.stockId || !setup) return null;
+  const si = sgrBomStockInfo(setup, o.stockId);
+  if(!si) return null;
+  const u = parseFloat(o.use)>0 ? parseFloat(o.use) : (parseFloat(o.qty)||0);
+  return { cost: sgrBomR2(u*si.info.buyCost), sell: sgrBomR2(u*si.info.buySell), si };
+}
+function sgrBomListValue(ml, setup){
+  let cost=0, sell=0, rows=0;
+  ((ml && ml.other) || []).forEach(o=>{ const v=sgrBomRowValue(o, setup); if(v){ cost+=v.cost; sell+=v.sell; rows++; } });
+  return { cost:sgrBomR2(cost), sell:sgrBomR2(sell), rows };
+}
+// Material cost / sell value of ONE unit of a selling item, from its recipe.
+function sgrBomRecipeUnitValue(setup, lines){
+  let cost=0, sell=0; const parts=[];
+  (Array.isArray(lines)?lines:[]).forEach(x=>{
+    const si = x && sgrBomStockInfo(setup, x.stockId); const A = parseFloat(x && x.amount)||0;
+    if(!si || !(A>0)){ parts.push(null); return; }
+    const f = 1 + sgrBomWastePct(setup, si.info, x.waste)/100;
+    const c = A*f*si.info.useCost, s = A*f*si.info.useSell;
+    cost+=c; sell+=s; parts.push({ cost:c, sell:s, ok:si.info.ok });
+  });
+  return { cost:sgrBomR2(cost), sell:sgrBomR2(sell), parts };
+}
+// Quote / job date gate — the new method applies from SGR_BOM_START.
+function sgrBomDateOf(rec){ return String(rec && (rec.date || rec.createdAt || rec.created_at) || '').slice(0,10); }
+function sgrBomJobApplies(job, quote){
+  const d = sgrBomDateOf(quote) || sgrBomDateOf(job);
+  return !!d && d >= SGR_BOM_START;
+}
+// What one quote line contributes, for the badge on the quote form.
+//   bom (n) · stock (sold as is) · service · norecipe (item without materials) · typed · empty
+function sgrBomLineStatus(l, setup, completeProducts){
+  if(!l || !(String(l.desc||'').trim() || parseFloat(l.unitPrice))) return { k:'empty' };
+  const cps = Array.isArray(completeProducts) ? completeProducts : [];
+  const cp = (l.cpId!==undefined && l.cpId!==null && l.cpId!=='') ? cps.find(c=>c && String(c.id)===String(l.cpId)) : null;
+  if(cp){
+    const n = (cp.items||[]).filter(it=>it && it.invItemId!==undefined && it.invItemId!==null && sgrBomStockInfo(setup, it.invItemId)).length;
+    return n ? { k:'bom', n } : { k:'norecipe', cp:true };
+  }
+  const item = (l.itemId!==undefined && l.itemId!==null && l.itemId!=='') ? setup.byId.get(String(l.itemId)) : null;
+  if(item){
+    const n = sgrBomRecipeLines(setup, item.id).length;
+    if(n) return { k:'bom', n };
+    if(sgrBomIsStock(item)) return { k:'stock' };
+    if(sgrBomIsServiceItem(item) || SGR_MATERIAL_SERVICE_UNITS.test(String(l.unit||'').trim()) || (SGR_MATERIAL_SERVICE_RE.test(item.name||'') && !sgrMaterialKinds(item.name||'').kinds.length)) return { k:'service' };
+    return { k:'norecipe', item };
+  }
+  const d = String(l.desc||'');
+  if(SGR_MATERIAL_SERVICE_UNITS.test(String(l.unit||'').trim()) || sgrMaterialKinds(d).labour || (SGR_MATERIAL_SERVICE_RE.test(d) && !sgrMaterialKinds(d).kinds.length)) return { k:'service' };
+  return { k:'typed' };
+}
+
 
 /* ═══════════════════════════════════════════════════════════
    EDITABLE DATA — change in Notepad if needed
@@ -7111,7 +7456,7 @@ function printJobCard(job, companies, materialList) {
       '<td class="c">'+sgrMatNum(_ml.qty[r.key])+' '+sgrMaterialQtyUnit(r)+'</td><td class="c">'+escapeHtml(sgrMaterialAmount(r,_ml.qty[r.key],_ml.rollW))+'</td></tr>';
   }).concat(_ml.other.map(function(o){
     return '<tr><td>'+escapeHtml(o.material)+'</td><td class="c">'+escapeHtml(o.size||'\u2014')+'</td>'+
-      '<td class="c">'+(o.qty>0?sgrMatNum(o.qty):'\u2014')+'</td><td class="c">'+escapeHtml(o.amount||'\u2014')+'</td></tr>';
+      '<td class="c">'+(o.qty>0?sgrMatNum(o.qty)+(o.unit?' '+escapeHtml(o.unit):''):'\u2014')+'</td><td class="c">'+escapeHtml(o.amount||'\u2014')+'</td></tr>';
   })).join('');
   const stageNames=['Lead','Brief','Design','Artwork Approval','Quote Approved','Deposit Received','In Production','Installation','Complete','Invoiced'];
   const currentStage = stageNames[job.stage]||'In Progress';
@@ -11768,7 +12113,7 @@ const UNIT_TYPE_OPTIONS = ['each','unit','m','m (linear)','m²','sheet','roll','
    BEFORE this rule with a lower fee keeps its saved fee (so documents already
    sent/invoiced never change total) unless the fee field itself is edited. */
 const SGR_SETUP_FEE_MIN = 100;
-function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies, nextNum, preparedBy, customers, setCustomers, savedCalcs, completeProducts, existingQuote, quickRates, initialData, quotes, accInvoices, jobs, canAdminRevise }) {
+function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies, nextNum, preparedBy, customers, setCustomers, savedCalcs, completeProducts, existingQuote, quickRates, initialData, quotes, accInvoices, jobs, canAdminRevise, calcSettings }) {
   const eq = existingQuote;
   // 2026-11-10 ADMIN REVISION: an existing quote that has already become a job.
   const _revJob = eq ? resolveJobForQuote(eq, jobs||[]) : null;
@@ -12507,6 +12852,18 @@ function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies,
               </div>
             </div>
           )}
+          {/* 2026-12-02 Bill of Materials — how many lines will reach the job's Material List from Stock */}
+          {(()=>{
+            const _bs = sgrBomSetup(calcSettings, inventory);
+            const st = lines.map(l=>sgrBomLineStatus(l,_bs,completeProducts).k).filter(k=>k!=='empty'&&k!=='service');
+            if(!st.length) return null;
+            const ok = st.filter(k=>k==='bom'||k==='stock').length;
+            return (
+              <div className={`mb-3 rounded-xl border px-3 py-2 text-xs ${ok===st.length?'bg-emerald-50 border-emerald-200 text-emerald-800':'bg-amber-50 border-amber-200 text-amber-800'}`}>
+                🧾 <strong>Bill of Materials:</strong> {ok} of {st.length} material line{st.length===1?'':'s'} will go onto the job's Material List from Stock{ok<st.length?' — the others are only estimated from their description. Pick inventory items that have materials set up (Inventory → 🧾 Bill of Materials).':'.'}
+              </div>
+            );
+          })()}
           <div className="space-y-3">
             {lines.map((line,idx)=>{
               const unitDropVal = UNIT_OPTIONS.includes(line.unit) ? line.unit : (line.unit ? 'custom' : '');
@@ -12525,6 +12882,17 @@ function CreateQuoteModal({ onClose, onSave, inventory, setInventory, companies,
                   </div>
                 )}
 
+                {/* 2026-12-02 Bill of Materials badge */}
+                {(()=>{
+                  const bs = sgrBomLineStatus(line, sgrBomSetup(calcSettings, inventory), completeProducts);
+                  if(bs.k==='empty'||bs.k==='service') return null;
+                  const good = bs.k==='bom'||bs.k==='stock';
+                  const txt = bs.k==='bom' ? '🧾 On the Bill of Materials · '+bs.n+' Stock material'+(bs.n===1?'':'s')
+                    : bs.k==='stock' ? '🧾 Stock material — sold as it is'
+                    : bs.k==='norecipe' ? (bs.cp ? '⚠ This Complete Product has no components picked from Stock' : '⚠ No materials set up for this item yet — Inventory → 🧾 Bill of Materials')
+                    : '⚠ Typed line — not on the Bill of Materials. Pick an inventory item instead';
+                  return <div className="px-4 pt-3"><span className={`inline-flex items-center gap-1 text-[11px] font-bold px-2.5 py-1 rounded-full border ${good?'bg-emerald-50 text-emerald-700 border-emerald-200':'bg-amber-50 text-amber-700 border-amber-200'}`}>{txt}</span></div>;
+                })()}
                 {/* ── ROW 1: Number badge + Description (full width) + Actions ── */}
                 <div className="flex items-start gap-3 px-4 pt-4 pb-2">
                   <span className="w-6 h-6 rounded-full bg-brand-500 text-white text-xs font-black flex items-center justify-center flex-shrink-0 mt-1">{idx+1}</span>
@@ -14664,7 +15032,7 @@ function reconcileJobInvoice(job, quotes, ctx){
 /* ═══════════════════════════════════════════
    QUOTES PAGE
 ═══════════════════════════════════════════ */
-function QuotesPage({ quotes, setQuotes, inventory, setInventory, companies, user, jobs, setJobs, customers, setCustomers, logoDataUrl, setLogoDataUrl, savedCalcs, purchaseOrders, setPurchaseOrders, completeProducts, setCompleteProducts, quickRates, accInvoices, setAccInvoices, onJobCreated, initialOpen, onInitialOpenHandled, onJobPaymentsClosed, creditNotes, setCreditNotes, onOpenCustomer, onOpenJob, forceSaveSections, quoteFollowUps, setQuoteFollowUps }) {
+function QuotesPage({ quotes, setQuotes, inventory, setInventory, companies, user, jobs, setJobs, customers, setCustomers, logoDataUrl, setLogoDataUrl, savedCalcs, purchaseOrders, setPurchaseOrders, completeProducts, setCompleteProducts, quickRates, accInvoices, setAccInvoices, onJobCreated, initialOpen, onInitialOpenHandled, onJobPaymentsClosed, creditNotes, setCreditNotes, onOpenCustomer, onOpenJob, forceSaveSections, quoteFollowUps, setQuoteFollowUps, calcSettings }) {
   const [subTab,    setSubTab]    = useState('quotes'); // 'quotes' | 'invoices'
   // INVOICE LIST CONSISTENCY (2026-08-24): Sales now presents the SAME
   // read-only invoice view Accounting does, from the same record — see the
@@ -17513,6 +17881,7 @@ function QuotesPage({ quotes, setQuotes, inventory, setInventory, companies, use
         savedCalcs={savedCalcs||[]}
         completeProducts={completeProducts||[]}
         quickRates={quickRates||[]}
+        calcSettings={calcSettings}
         quotes={quotes}
       />}
       {/* ── Edit Quote modal ── */}
@@ -17525,6 +17894,7 @@ function QuotesPage({ quotes, setQuotes, inventory, setInventory, companies, use
         savedCalcs={savedCalcs||[]}
         completeProducts={completeProducts||[]}
         quickRates={quickRates||[]}
+        calcSettings={calcSettings}
         existingQuote={editQuote}
         quotes={quotes}
         accInvoices={accInvoices}
@@ -17539,6 +17909,7 @@ function QuotesPage({ quotes, setQuotes, inventory, setInventory, companies, use
         savedCalcs={savedCalcs||[]}
         completeProducts={completeProducts||[]}
         quickRates={quickRates||[]}
+        calcSettings={calcSettings}
         initialData={copyQuote}
         quotes={quotes}
       />}
@@ -21888,7 +22259,7 @@ function DashboardPage({ jobs, quotes, inventory, companies, user, logoDataUrl, 
 /* ═══════════════════════════════════════════
    JOB DETAIL  (with editable cost breakdown)
 ═══════════════════════════════════════════ */
-function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack, user, logoDataUrl, accInvoices, customers, onOpenQuote, onOpenInvoice, onOpenJobPayments, onOpenCustomer, purchaseOrders, setPurchaseOrders, suppliers, inventory, completeProducts }) {
+function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack, user, logoDataUrl, accInvoices, customers, onOpenQuote, onOpenInvoice, onOpenJobPayments, onOpenCustomer, purchaseOrders, setPurchaseOrders, suppliers, inventory, completeProducts, calcSettings }) {
   const [showInvoiceEmail, setShowInvoiceEmail] = useState(false);
   // 2026-08-21 PURCHASE ORDER MIGRATION POLICY CHANGE: manual, OPTIONAL
   // "Create Purchase Order" action lives here — the preferred placement per
@@ -22351,11 +22722,22 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
   function rebuildMaterials(){ setMatDraft(matDraftFrom(_matAuto)); }
   function cancelMaterials(){ setEditingMaterials(false); setMatDraft(null); }
   function setMatQty(key,val){ setMatDraft(d=>({...d, qty:{...d.qty,[key]:val}})); }
-  function setMatOther(id,field,val){ setMatDraft(d=>({...d, other:d.other.map(o=>o.id===id?{...o,[field]:val}:o)})); }
+  function setMatOther(id,field,val){ setMatDraft(d=>({...d, other:d.other.map(o=>o.id===id?{...o,[field]:val, ...(field==='qty'?{use:undefined}:{})}:o)})); }
+  // 2026-12-02: add a Stock item by hand (keeps its link, so it is costed).
+  function addMatStock(stockId){
+    const si=sgrBomStockInfo(_bomSetup, stockId); if(!si) return;
+    setMatDraft(d=>({...d, other:[...d.other, {id:'b:'+si.id+':'+Date.now().toString(36), material:String(si.item.name||'').trim(), size:si.info.size, qty:'', amount:'', stockId:si.id, sku:si.item.sku||'', unit:si.info.buy}]}));
+  }
   function addMatOther(){ setMatDraft(d=>({...d, other:[...d.other,{id:'o'+Date.now()+Math.random().toString(36).slice(2,6), material:'', size:'', qty:'', amount:''}]})); }
   function removeMatOther(id){ setMatDraft(d=>({...d, other:d.other.filter(o=>o.id!==id)})); }
   async function saveMaterials(){
-    const clean = sgrMaterialList({ [SGR_MATERIAL_LIST_KEY]: matDraft });
+    // Stock rows whose quantity was typed by hand get their m² / m text worked out.
+    const _draft = { ...matDraft, other:(matDraft.other||[]).map(o=>{
+      if(!o || !o.stockId || parseFloat(o.use)>0) return o;
+      const si=sgrBomStockInfo(_bomSetup, o.stockId);
+      return si ? { ...o, amount: sgrBomAmountForQty(si.info, o.qty) } : o;
+    }) };
+    const clean = sgrMaterialList({ [SGR_MATERIAL_LIST_KEY]: _draft });
     const nextBd = {...(job.breakdown && typeof job.breakdown==='object' ? job.breakdown : {}), [SGR_MATERIAL_LIST_KEY]: clean};
     // Saved exactly as the automatic list -> store nothing, so the table keeps
     // following the quote. Only a real edit is kept as this job's own list.
@@ -22479,10 +22861,20 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
   // quote on conversion), else the source quote's.
   const _matSrcQ   = job.quoteNum ? resolveQuoteForJob(job, quotes) : null;
   const _matLines  = (job.lines||[]).length ? job.lines : ((_matSrcQ && _matSrcQ.lines) || []);
-  const _matAuto   = sgrAutoMaterialList(_matLines, { inventory, completeProducts, rollW: SGR_MATERIAL_ROLL_W });
+  // 2026-12-02 Bill of Materials — quotes dated SGR_BOM_START or later.
+  const _bomOn     = sgrBomJobApplies(job, _matSrcQ);
+  const _bomSetup  = sgrBomSetup(calcSettings, inventory);
+  const _matAuto   = sgrAutoMaterialList(_matLines, { inventory, completeProducts, rollW: SGR_MATERIAL_ROLL_W, bom: _bomOn ? _bomSetup : null });
   const _matEdited = !!(job.breakdown && typeof job.breakdown==='object' && job.breakdown[SGR_MATERIAL_LIST_KEY]);
   const _matList   = _matEdited ? sgrMaterialList(job.breakdown) : _matAuto; // what shows and prints
   const _matCount  = sgrMaterialListCount(_matList);
+  const _bomInfo   = _bomOn ? _matAuto.bom : null;
+  const _bomVal    = _bomOn ? sgrBomListValue(_matList, _bomSetup) : null;
+  const _bomShowCost = _bomOn && isAdmin;
+  const _bomMatUncovered = _bomInfo ? _bomInfo.uncovered.filter(l=>{ const k=sgrBomLineStatus(l,_bomSetup,completeProducts).k; return k!=='service' && k!=='empty'; }) : [];
+  const _bomNeedsSize = _bomInfo ? _bomInfo.rows.filter(r=>r.needsSize).map(r=>r.material) : [];
+  const _bomOversize  = _bomInfo ? _bomInfo.rows.filter(r=>r.oversize).map(r=>r.material) : [];
+  const _bomStockList = _bomOn ? [..._bomSetup.specs.keys()].map(id=>sgrBomStockInfo(_bomSetup,id)).filter(Boolean).sort((a,b)=>String(a.item.name).localeCompare(String(b.item.name))) : [];
   const _matRollW  = editingMaterials && matDraft ? (parseFloat(matDraft.rollW)>0 ? parseFloat(matDraft.rollW) : SGR_MATERIAL_ROLL_W) : _matList.rollW;
   const _matVinylM = editingMaterials && matDraft ? (parseFloat(matDraft.qty.vinyl_white)||0)+(parseFloat(matDraft.qty.vinyl_grey)||0) : 0;
 
@@ -22853,7 +23245,7 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
             <span className={`text-gray-400 text-xs font-bold transition-transform duration-200 ${(materialsOpen||editingMaterials)?'rotate-180':''}`} style={{display:'inline-block'}}>▼</span>
             <div className="min-w-0">
               <h3 className="text-sm font-bold text-gray-700">📦 Material List</h3>
-              <p className="text-xs text-gray-400 mt-0.5 truncate">{(_matCount>0 ? _matCount+' material'+(_matCount===1?'':'s')+' needed' : 'No materials picked up from the quote')+(_matEdited ? ' · edited by hand' : ' · automatic from the quote')}</p>
+              <p className="text-xs text-gray-400 mt-0.5 truncate">{(_matCount>0 ? _matCount+' material'+(_matCount===1?'':'s')+' needed' : 'No materials picked up from the quote')+(_matEdited ? ' · edited by hand' : ' · automatic from the quote')+(_bomOn ? ' · 🧾 Bill of Materials' : '')}</p>
             </div>
           </button>
           {readOnly ? null : !editingMaterials
@@ -22915,7 +23307,7 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
                         <td className="py-1.5 pr-3"><input value={o.size} onChange={e=>setMatOther(o.id,'size',e.target.value)} placeholder="Std size"
                           className="w-full border border-gray-300 rounded-lg px-2 py-1.5 text-sm focus:ring-2 focus:ring-brand-400 focus:border-brand-400"/></td>
                         <td className="py-1.5 pr-3"><input type="number" min="0" step="any" value={o.qty} onChange={e=>setMatOther(o.id,'qty',e.target.value)} placeholder="0"
-                          className="w-20 border border-gray-300 rounded-lg px-2 py-1.5 text-sm text-right focus:ring-2 focus:ring-brand-400 focus:border-brand-400"/></td>
+                          className="w-20 border border-gray-300 rounded-lg px-2 py-1.5 text-sm text-right focus:ring-2 focus:ring-brand-400 focus:border-brand-400"/>{o.unit&&<span className="ml-1 text-xs text-gray-400">{o.unit}</span>}</td>
                         <td className="py-1.5">
                           <div className="flex items-center justify-end gap-1.5">
                             <input value={o.amount} onChange={e=>setMatOther(o.id,'amount',e.target.value)} placeholder="m² or units"
@@ -22928,9 +23320,19 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
                   </tbody>
                 </table>
               </div>
-              <button onClick={addMatOther} className="text-brand-500 hover:text-brand-600 text-xs font-semibold hover:underline">+ Add other material</button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={addMatOther} className="text-brand-500 hover:text-brand-600 text-xs font-semibold hover:underline">+ Add other material</button>
+                {_bomStockList.length>0&&(
+                  <select value="" onChange={e=>{ if(e.target.value) addMatStock(e.target.value); }}
+                    className="text-xs border border-gray-300 rounded-lg px-2 py-1.5 bg-white text-gray-600 max-w-xs">
+                    <option value="">+ Add Stock material…</option>
+                    {_bomStockList.map(si=><option key={si.id} value={si.id}>{String(si.item.name||'').slice(0,70)} — {si.info.size}</option>)}
+                  </select>
+                )}
+              </div>
             </div>
           ) : (
+            <div className="space-y-3">
             <div className="overflow-x-auto">
               <table className="w-full text-sm" style={{minWidth:'480px'}}>
                 <thead>
@@ -22939,37 +23341,66 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
                     <th className="py-2 pr-3">Std Size</th>
                     <th className="py-2 pr-3 text-right">Qty</th>
                     <th className="py-2 text-right">Sq m / Unit</th>
+                    {_bomShowCost&&<th className="py-2 pl-3 text-right">Cost</th>}
                   </tr>
                 </thead>
                 <tbody>
                   {SGR_MATERIAL_ROWS.map(row=>{
                     const q=_matList.qty[row.key]||0;
+                    if(_bomOn && !(q>0)) return null; // new method: only what the job needs
                     return (
                     <tr key={row.key} className="border-b border-gray-50">
-                      <td className={`py-1.5 pr-3 ${q>0?'text-gray-800 font-semibold':'text-gray-400'}`}>{row.material}</td>
+                      <td className={`py-1.5 pr-3 ${q>0?'text-gray-800 font-semibold':'text-gray-400'}`}>{row.material}{_bomOn&&<span className="block text-[11px] font-normal text-amber-600">estimated from the description</span>}</td>
                       <td className={`py-1.5 pr-3 text-xs whitespace-nowrap ${q>0?'text-gray-500':'text-gray-300'}`}>{sgrMaterialStdSize(row,_matList.rollW)}</td>
                       <td className={`py-1.5 pr-3 text-right whitespace-nowrap ${q>0?'text-gray-700':'text-gray-300'}`}>{q>0 ? sgrMatNum(q)+' '+sgrMaterialQtyUnit(row) : '—'}</td>
                       <td className={`py-1.5 text-right whitespace-nowrap ${q>0?'text-gray-700 font-semibold':'text-gray-300'}`}>{sgrMaterialAmount(row,q,_matList.rollW)}</td>
+                      {_bomShowCost&&<td className="py-1.5 pl-3 text-right text-gray-300">—</td>}
                     </tr>
                     );
                   })}
-                  {_matList.other.length ? _matList.other.map(o=>(
+                  {_matList.other.length ? _matList.other.map(o=>{
+                    const v=_bomShowCost ? sgrBomRowValue(o,_bomSetup) : null;
+                    return (
                     <tr key={o.id} className="border-b border-gray-50">
-                      <td className="py-1.5 pr-3 text-gray-800 font-semibold">{o.material}</td>
+                      <td className="py-1.5 pr-3 text-gray-800 font-semibold">{o.material}
+                        {o.stockId
+                          ? <span className="block text-[11px] font-normal text-gray-400">{(o.sku?o.sku+' · ':'')+'from Stock'+(o.net>0?' · '+sgrMatNum(o.net)+' m² of pieces':'')}</span>
+                          : (_bomOn&&<span className="block text-[11px] font-normal text-amber-600">estimated from the description</span>)}
+                      </td>
                       <td className="py-1.5 pr-3 text-gray-500 text-xs">{o.size||'—'}</td>
-                      <td className="py-1.5 pr-3 text-right text-gray-700 whitespace-nowrap">{o.qty>0?sgrMatNum(o.qty):'—'}</td>
+                      <td className="py-1.5 pr-3 text-right text-gray-700 whitespace-nowrap">{o.qty>0?sgrMatNum(o.qty)+(o.unit?' '+o.unit:''):'—'}</td>
                       <td className="py-1.5 text-right text-gray-700 font-semibold whitespace-nowrap">{o.amount||'—'}</td>
+                      {_bomShowCost&&<td className="py-1.5 pl-3 text-right text-gray-700 whitespace-nowrap">{v?zar(v.cost):'—'}</td>}
                     </tr>
-                  )) : (
+                    );
+                  }) : (
                     <tr className="border-b border-gray-50">
                       <td className="py-1.5 pr-3 text-gray-400">Other (ABS, Magnetic, PVC Banner…)</td>
                       <td className="py-1.5 pr-3 text-gray-300 text-xs">—</td>
                       <td className="py-1.5 pr-3 text-right text-gray-300">—</td>
                       <td className="py-1.5 text-right text-gray-300">—</td>
+                      {_bomShowCost&&<td className="py-1.5 pl-3 text-right text-gray-300">—</td>}
                     </tr>
                   )}
                 </tbody>
+                {_bomShowCost&&_bomVal&&_bomVal.rows>0&&(
+                  <tfoot>
+                    <tr>
+                      <td colSpan={4} className="pt-2 text-right text-xs font-bold text-gray-500">Stock materials at cost price</td>
+                      <td className="pt-2 pl-3 text-right font-black text-gray-900 whitespace-nowrap">{zar(_bomVal.cost)}</td>
+                    </tr>
+                  </tfoot>
+                )}
               </table>
+            </div>
+            {_bomInfo&&(
+              <div className="bg-gray-50 border border-gray-100 rounded-xl p-3 text-xs text-gray-600 space-y-1">
+                <p><strong>🧾 Bill of Materials</strong> — {_bomInfo.covered} of {_bomInfo.covered+_bomMatUncovered.length} material line{(_bomInfo.covered+_bomMatUncovered.length)===1?'':'s'} worked out from Stock{_matEdited?' (the table above was edited by hand)':''}.</p>
+                {_bomMatUncovered.length>0&&<p className="text-amber-700">⚠ No materials set up — estimated from the description: {_bomMatUncovered.map(l=>String(l.desc||'').split('\n')[0].slice(0,60)).join(' · ')}</p>}
+                {_bomNeedsSize.length>0&&<p className="text-red-600">⚠ Size missing — set it in Inventory → 🧾 Bill of Materials: {_bomNeedsSize.join(' · ')}</p>}
+                {_bomOversize.length>0&&<p className="text-amber-700">⚠ Pieces larger than the sheet / roll (joins needed): {_bomOversize.join(' · ')}</p>}
+              </div>
+            )}
             </div>
           )}
         </div>
@@ -23008,6 +23439,12 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
                   <p className="text-xs text-blue-700">Franchise Royalty = 6% of R {job.value.toLocaleString()} = <strong>R {Math.round(job.value*0.06).toLocaleString()}</strong></p>
                   <button onClick={autoRoyalty} className="text-xs text-blue-600 font-bold hover:underline ml-2">Auto-fill →</button>
                 </div>
+                {_bomOn&&_bomVal&&_bomVal.rows>0&&(
+                <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-3 flex items-center justify-between">
+                  <p className="text-xs text-emerald-700">Materials from the Bill of Materials = <strong>R {_bomVal.cost.toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2})}</strong> at Stock cost{_bomMatUncovered.length?' — '+_bomMatUncovered.length+' line'+(_bomMatUncovered.length===1?'':'s')+' with no materials set up not included':''}</p>
+                  <button onClick={()=>updateBd('materials', String(_bomVal.cost))} className="text-xs text-emerald-700 font-bold hover:underline ml-2 whitespace-nowrap">Auto-fill →</button>
+                </div>
+                )}
                 {COST_CATS.map(cat=>(
                   <div key={cat.key} className="flex items-center gap-3">
                     <span className="text-lg w-7 flex-shrink-0 text-center">{cat.icon}</span>
@@ -23312,7 +23749,7 @@ function JobDetail({ jobId, jobs, setJobs, quotes, setQuotes, companies, onBack,
 const DONE_STATUSES = ['completed','invoiced'];
 const WIP_STATUSES  = STAGE_STATUSES.filter(s=>!DONE_STATUSES.includes(s));
 
-function JobsPage({ jobs, setJobs, quotes, setQuotes, companies, user, entityFilter, setEntityFilter, logoDataUrl, highlightJobId, onHighlightCleared, proposedProjects=[], setProposedProjects, accInvoices, customers, onOpenQuote, onOpenInvoice, onOpenJobPayments, onOpenCustomer, purchaseOrders, setPurchaseOrders, suppliers, forceSaveSections, inventory, completeProducts }) {
+function JobsPage({ jobs, setJobs, quotes, setQuotes, companies, user, entityFilter, setEntityFilter, logoDataUrl, highlightJobId, onHighlightCleared, proposedProjects=[], setProposedProjects, accInvoices, customers, onOpenQuote, onOpenInvoice, onOpenJobPayments, onOpenCustomer, purchaseOrders, setPurchaseOrders, suppliers, forceSaveSections, inventory, completeProducts, calcSettings }) {
   // ── POST-MIGRATION STABILIZATION (2026-08-24) — FRONTEND AUDIT (BUG 8) ────
   // The job cards in this list render an inline due-date <input> whose onChange
   // called `updateJobDueDate` — a function defined ONLY inside JobDetail. It
@@ -23487,7 +23924,7 @@ function JobsPage({ jobs, setJobs, quotes, setQuotes, companies, user, entityFil
   const completedCount = visibleJobs.filter(j=> DONE_STATUSES.includes(j.status)).length;
   const statusOpts     = jobTab==='active' ? WIP_STATUSES : DONE_STATUSES;
 
-  if(detail!==null) return <JobDetail jobId={detail} jobs={jobs} setJobs={setJobs} quotes={quotes} setQuotes={setQuotes} companies={companies} onBack={()=>setDetail(null)} user={user} logoDataUrl={logoDataUrl} accInvoices={accInvoices} customers={customers} onOpenQuote={onOpenQuote} onOpenInvoice={onOpenInvoice} onOpenJobPayments={onOpenJobPayments} onOpenCustomer={onOpenCustomer} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} inventory={inventory} completeProducts={completeProducts}/>;
+  if(detail!==null) return <JobDetail jobId={detail} jobs={jobs} setJobs={setJobs} quotes={quotes} setQuotes={setQuotes} companies={companies} onBack={()=>setDetail(null)} user={user} logoDataUrl={logoDataUrl} accInvoices={accInvoices} customers={customers} onOpenQuote={onOpenQuote} onOpenInvoice={onOpenInvoice} onOpenJobPayments={onOpenJobPayments} onOpenCustomer={onOpenCustomer} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} inventory={inventory} completeProducts={completeProducts} calcSettings={calcSettings}/>;
 
   return (
     <div className="p-4 space-y-4">
@@ -24234,7 +24671,7 @@ function ProductPickerModal({ completeProducts, onAdd, onClose }) {
     if(!itemId) return alert('Please select a stock item first.');
     const inv = (inventory||[]).find(i=>String(i.id)===String(itemId));
     if(!inv) return;
-    setItems(prev=>[...prev,{id:nextId.current++,cat:catId,desc:inv.name,qty:1,unit:inv.unit,unitCost:Number(inv.cost)||0}]);
+    setItems(prev=>[...prev,{id:nextId.current++,cat:catId,desc:inv.name,qty:1,unit:inv.unit,unitCost:Number(inv.cost)||0,invItemId:inv.id}]); // 2026-12-02: invItemId → Bill of Materials
     setExpanded(prev=>new Set([...prev,catId]));
     // Reset item selection but keep category selected for quick multi-add
     setSelStock(p=>({...p,[catId]:{...p[catId],invItemId:''}}));
@@ -24445,7 +24882,7 @@ function SignageCalc({ savedCalcs, setSavedCalcs, completeProducts, setCompleteP
     if(!itemId) return alert('Please select a stock item first.');
     const inv = (inventory||[]).find(i=>String(i.id)===String(itemId));
     if(!inv) return;
-    setItems(prev=>[...prev,{id:nextId.current++,cat:catId,desc:inv.name,qty:1,unit:inv.unit,unitCost:Number(inv.cost)||0}]);
+    setItems(prev=>[...prev,{id:nextId.current++,cat:catId,desc:inv.name,qty:1,unit:inv.unit,unitCost:Number(inv.cost)||0,invItemId:inv.id}]); // 2026-12-02: invItemId → Bill of Materials
     setExpanded(prev=>new Set([...prev,catId]));
     // Reset item selection but keep category selected for quick multi-add
     setSelStock(p=>({...p,[catId]:{...p[catId],invItemId:''}}));
@@ -27533,7 +27970,7 @@ function CreateCustomPOModal({ onClose, onSave, suppliers, job=null, quote=null 
    gets its own tick box. A job that completes drops out with its own ordered
    quantity, so it can never hide a newer job's requirement.
 ════════════════════════════════════════ */
-function MaterialOrderTable({ jobs, quotes, inventory, completeProducts, suppliers, user, materialOrders, setMaterialOrders }) {
+function MaterialOrderTable({ jobs, quotes, inventory, completeProducts, calcSettings, suppliers, user, materialOrders, setMaterialOrders }) {
   const [open, setOpen] = useState(true);
   const [allJobs, setAllJobs] = useState(false);
   const [editing, setEditing] = useState(false);
@@ -27547,14 +27984,14 @@ function MaterialOrderTable({ jobs, quotes, inventory, completeProducts, supplie
     const jobNum = {};
     const map = new Map();
     SGR_MATERIAL_ROWS.forEach(r=>map.set(r.key,{ matId:r.key, row:r, material:r.material, need:{} }));
-    const ctx = { quotes, inventory, completeProducts };
+    const ctx = { quotes, inventory, completeProducts, calcSettings: calcSettings||[] };
     myJobs.forEach(j=>{
       const jk=String(j.id); jobNum[jk]=j.num||('#'+jk);
       let ml; try { ml=sgrJobMaterialList(j, ctx); } catch(_){ return; }
       SGR_MATERIAL_ROWS.forEach(r=>{ const q=ml.qty[r.key]; if(q>0) map.get(r.key).need[jk]=q; });
       ml.other.forEach(o=>{
         if(!(o.qty>0)) return;
-        const unit=String(o.amount||'').replace(/^[\d.,\s]+/,'').trim();
+        const unit=o.unit || String(o.amount||'').replace(/^[\d.,\s]+/,'').trim(); // 2026-12-02: Stock rows carry their count unit
         const id='o:'+o.material.toLowerCase();
         let e=map.get(id);
         if(!e){ e={ matId:id, row:null, material:o.material, size:o.size||'', unit, need:{} }; map.set(id,e); }
@@ -27587,7 +28024,7 @@ function MaterialOrderTable({ jobs, quotes, inventory, completeProducts, supplie
         jobsTip: Object.keys(e.need).map(jk=>jobNum[jk]+': '+sgrMatNum(e.need[jk])).join('\n') });
     });
     return { rows, jobCount: myJobs.length, toOrder: rows.filter(r=>r.total>0 && r.outstanding>0).length };
-  },[jobs, quotes, inventory, completeProducts, materialOrders, allJobs, scope]);
+  },[jobs, quotes, inventory, completeProducts, calcSettings, materialOrders, allJobs, scope]);
 
   const unitOf = e=>e.row ? sgrMaterialQtyUnit(e.row) : (e.unit||'');
   const sizeOf = e=>e.row ? sgrMaterialStdSize(e.row, SGR_MATERIAL_ROLL_W) : (e.size||'—');
@@ -27783,7 +28220,7 @@ function MaterialOrderTable({ jobs, quotes, inventory, completeProducts, supplie
 /* ═══════════════════════════════════════════
    PURCHASE ORDERS PAGE
 ═══════════════════════════════════════════ */
-function PurchaseOrdersPage({ purchaseOrders, setPurchaseOrders, suppliers, user, jobs, quotes, inventory, completeProducts, materialOrders, setMaterialOrders }) {
+function PurchaseOrdersPage({ purchaseOrders, setPurchaseOrders, suppliers, user, jobs, quotes, inventory, completeProducts, materialOrders, setMaterialOrders, calcSettings }) {
   const [viewPO, setViewPO] = useState(null);
   const [filter, setFilter] = useState('all');
   const [search, setSearch] = useState('');
@@ -27879,7 +28316,7 @@ function PurchaseOrdersPage({ purchaseOrders, setPurchaseOrders, suppliers, user
       </div>
 
       {/* 2026-11-22: all jobs' material totals, supplier and ordered ticks */}
-      {setMaterialOrders&&<MaterialOrderTable jobs={jobs} quotes={quotes} inventory={inventory} completeProducts={completeProducts} suppliers={suppliers||[]} user={user} materialOrders={materialOrders} setMaterialOrders={setMaterialOrders}/>}
+      {setMaterialOrders&&<MaterialOrderTable jobs={jobs} quotes={quotes} inventory={inventory} completeProducts={completeProducts} calcSettings={calcSettings} suppliers={suppliers||[]} user={user} materialOrders={materialOrders} setMaterialOrders={setMaterialOrders}/>}
 
       {/* Search */}
       <div className="relative mb-4">
@@ -28973,7 +29410,365 @@ function QuickRatesPanel({ quickRates, setQuickRates, suppliers, inventory, setI
   );
 }
 
-function InventoryPage({ inventory, setInventory, suppliers, user, completeProducts, setCompleteProducts, quotes, setQuotes, companies, logoDataUrl, quickRates, setQuickRates }) {
+/* ═══════════════════════════════════════════════════════════
+   INVENTORY → 🧾 BILL OF MATERIALS (2026-12-02)
+   Where the new quoting method is set up:
+   1. Stock material sizes (sheet / roll / length / each) — read from the
+      item names, correct or complete them here.
+   2. Materials per unit sold for every selling item (its recipe).
+   3. Default waste %.
+   Saved as records in platform_state `calcSettings` (see the BILL OF
+   MATERIALS engine block) through the existing three-way merge.
+═══════════════════════════════════════════════════════════ */
+function sgrBomPutRecord(setCalcSettings, rec){
+  setCalcSettings(prev=>{
+    const list = Array.isArray(prev) ? prev.slice() : [];
+    const i = list.findIndex(r=>r && r.id===rec.id);
+    if(i>=0) list[i] = rec; else list.push(rec);
+    return list;
+  });
+}
+function sgrBomDropRecord(setCalcSettings, id){
+  setCalcSettings(prev=>Array.isArray(prev) ? prev.filter(r=>!(r && r.id===id)) : prev);
+}
+const sgrBomMoney = n => 'R '+(Math.round((parseFloat(n)||0)*100)/100).toLocaleString('en-ZA',{minimumFractionDigits:2,maximumFractionDigits:2});
+function sgrBomSpecDraft(spec){
+  const d = { kind: spec && spec.kind || 'each' };
+  ['w','h','widthMm','usableMm','lengthM'].forEach(k=>{ d[k] = spec && parseFloat(spec[k])>0 ? String(spec[k]) : ''; });
+  d.priceIs = spec && spec.priceIs || 'length';
+  return d;
+}
+function sgrBomSpecFromDraft(d){
+  const s = { kind:d.kind };
+  const f = {sheet:['w','h'], roll:['widthMm','usableMm','lengthM'], rollm:['widthMm','usableMm'], length:['lengthM'], each:[]}[d.kind] || [];
+  f.forEach(k=>{ const v=parseFloat(String(d[k]).replace(',','.')); if(v>0) s[k]=v; });
+  if((d.kind==='roll'||d.kind==='rollm') && !(s.usableMm>0) && s.widthMm>0) s.usableMm = s.widthMm;
+  if(d.kind==='length') s.priceIs = d.priceIs==='m' ? 'm' : 'length';
+  return s;
+}
+
+function BomRecipeModal({ item, setup, stockItems, readOnly, onSave, onRemove, onClose }){
+  const existing = setup.recipes.get(String(item.id));
+  const isM2 = /^(m²|m2|sqm)$/i.test(String(item.unit||'').trim());
+  const nid = () => 'r'+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+  const blank = () => ({ id:nid(), stockId:'', basis: isM2 ? 'area' : 'qty', amount:'1', waste:'' });
+  const [rows, setRows] = useState(()=>{
+    const r = existing && Array.isArray(existing.lines) ? existing.lines.map(x=>({ id:x.id||nid(), stockId:String(x.stockId||''), basis:x.basis==='qty'?'qty':'area', amount:String(x.amount??''), waste: x.waste===undefined||x.waste===null ? '' : String(x.waste) })) : [];
+    return r.length ? r : [blank()];
+  });
+  const [copyFrom, setCopyFrom] = useState('');
+  const unitSold = String(item.unit||'unit').trim() || 'unit';
+  const upd = (id,f,v) => setRows(rs=>rs.map(r=>r.id===id ? { ...r, [f]:v } : r));
+  const others = [...setup.recipes.keys()].filter(k=>k!==String(item.id)).map(k=>setup.byId.get(k)).filter(Boolean).sort((a,b)=>String(a.name).localeCompare(String(b.name)));
+  function doCopy(id){
+    const r = setup.recipes.get(String(id)); if(!r || !Array.isArray(r.lines)) return;
+    setRows(r.lines.map(x=>({ id:nid(), stockId:String(x.stockId||''), basis:x.basis==='qty'?'qty':'area', amount:String(x.amount??''), waste: x.waste===undefined||x.waste===null ? '' : String(x.waste) })));
+    setCopyFrom('');
+  }
+  const clean = rows.filter(r=>r.stockId && parseFloat(String(r.amount).replace(',','.'))>0).map(r=>{
+    const si = sgrBomStockInfo(setup, r.stockId);
+    const basis = si && si.info.use==='m²' && r.basis!=='qty' ? 'area' : 'qty';
+    const w = String(r.waste).trim()==='' ? '' : (parseFloat(String(r.waste).replace(',','.'))>=0 ? parseFloat(String(r.waste).replace(',','.')) : '');
+    return { id:r.id, stockId:String(r.stockId), basis, amount:parseFloat(String(r.amount).replace(',','.')), waste:w };
+  });
+  const val = sgrBomRecipeUnitValue(setup, clean);
+  const price = parseFloat(item.sell)||0;
+  const iCls = 'border border-gray-300 rounded-lg px-2 py-1.5 text-xs bg-white focus:ring-2 focus:ring-brand-400 focus:border-brand-400';
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 modal-backdrop p-4">
+      <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[90vh] flex flex-col overflow-hidden">
+        <div className="px-5 py-4 flex items-start justify-between gap-3 flex-shrink-0" style={{background:'#06065c'}}>
+          <div className="min-w-0">
+            <p className="text-white font-bold" style={{fontFamily:'Barlow Condensed,sans-serif',letterSpacing:'0.06em',fontSize:'1rem'}}>🧾 MATERIALS PER {unitSold.toUpperCase()} SOLD</p>
+            <p className="text-white/70 text-xs mt-0.5 break-words">{item.sku?item.sku+' · ':''}{item.name}</p>
+          </div>
+          <button onClick={onClose} className="text-white/60 hover:text-white text-lg">✕</button>
+        </div>
+        <div className="overflow-y-auto flex-1 p-5 space-y-4">
+          <div className="bg-blue-50 border border-blue-100 rounded-xl p-3 text-xs text-blue-800 space-y-1">
+            <p>List the <strong>Stock</strong> materials that one {unitSold} of this item uses. Every quote line that picks this item then puts these materials on the job's Material List, worked out on the real sheet / roll size.</p>
+            {isM2 && <p><strong>m² per m² of the line</strong> uses the line's length × width: 1 = one layer (e.g. the print vinyl), 2 = both sides. Pieces are laid out on the sheet or across the roll.</p>}
+            <p>Leave waste blank to use the default ({setup.waste.sheet}% sheets · {setup.waste.roll}% rolls · {setup.waste.other}% other).</p>
+          </div>
+          {!readOnly && others.length>0 && (
+            <div className="flex items-center gap-2 text-xs">
+              <span className="text-gray-500 font-semibold">Copy from</span>
+              <select value={copyFrom} onChange={e=>{ setCopyFrom(e.target.value); if(e.target.value) doCopy(e.target.value); }} className={iCls+' max-w-md'}>
+                <option value="">another item with materials…</option>
+                {others.map(o=><option key={o.id} value={String(o.id)}>{String(o.name).slice(0,80)}</option>)}
+              </select>
+            </div>
+          )}
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs" style={{minWidth:'760px'}}>
+              <thead>
+                <tr className="text-left font-black text-gray-400 uppercase tracking-wider border-b border-gray-200">
+                  <th className="py-2 pr-2">Stock material</th>
+                  <th className="py-2 pr-2">How much</th>
+                  <th className="py-2 pr-2">Amount</th>
+                  <th className="py-2 pr-2">Waste %</th>
+                  <th className="py-2 text-right">Cost / {unitSold}</th>
+                  <th></th>
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r)=>{
+                  const si = r.stockId ? sgrBomStockInfo(setup, r.stockId) : null;
+                  const m2 = si && si.info.use==='m²';
+                  const ci = clean.findIndex(c=>c.id===r.id);
+                  const part = ci>=0 ? val.parts[ci] : null;
+                  const useUnit = si ? si.info.use : '';
+                  return (
+                    <tr key={r.id} className="border-b border-gray-50 align-top">
+                      <td className="py-1.5 pr-2">
+                        <select value={r.stockId} disabled={readOnly} onChange={e=>upd(r.id,'stockId',e.target.value)} className={iCls+' w-full max-w-xs'}>
+                          <option value="">Pick a Stock material…</option>
+                          {stockItems.map(s=><option key={s.id} value={String(s.id)}>{String(s.name).slice(0,70)}</option>)}
+                        </select>
+                        {si && <p className={`mt-0.5 ${si.info.ok?'text-gray-400':'text-red-600 font-semibold'}`}>{si.info.size}{si.info.ok&&si.info.use!=='each' ? ' · '+sgrBomMoney(si.info.useCost)+' per '+si.info.use : ''}</p>}
+                      </td>
+                      <td className="py-1.5 pr-2">
+                        {m2 && isM2 ? (
+                          <select value={r.basis} disabled={readOnly} onChange={e=>upd(r.id,'basis',e.target.value)} className={iCls}>
+                            <option value="area">m² per m² of the line (uses L × W)</option>
+                            <option value="qty">m² per {unitSold} — fixed</option>
+                          </select>
+                        ) : <span className="text-gray-500 inline-block pt-1.5">{useUnit ? useUnit+' per '+unitSold : '—'}</span>}
+                      </td>
+                      <td className="py-1.5 pr-2"><input type="number" min="0" step="any" value={r.amount} disabled={readOnly} onChange={e=>upd(r.id,'amount',e.target.value)} className={iCls+' w-20 text-right'}/></td>
+                      <td className="py-1.5 pr-2"><input type="number" min="0" step="any" value={r.waste} disabled={readOnly} onChange={e=>upd(r.id,'waste',e.target.value)}
+                        placeholder={si ? String(sgrBomWastePct(setup, si.info)) : ''} className={iCls+' w-16 text-right'}/></td>
+                      <td className="py-1.5 text-right whitespace-nowrap text-gray-700 pt-2.5">{part ? sgrBomMoney(part.cost) : '—'}</td>
+                      <td className="py-1.5 pl-2 text-right">{!readOnly && <button onClick={()=>setRows(rs=>rs.filter(x=>x.id!==r.id))} title="Remove" className="text-gray-300 hover:text-red-500 font-bold px-1 pt-1.5">✕</button>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          {!readOnly && <button onClick={()=>setRows(rs=>[...rs, blank()])} className="text-brand-500 hover:text-brand-600 text-xs font-semibold hover:underline">+ Add Stock material</button>}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+            <div className="bg-gray-50 rounded-xl p-3"><p className="text-[11px] text-gray-400 font-semibold">Material cost / {unitSold}</p><p className="font-black text-gray-900">{sgrBomMoney(val.cost)}</p></div>
+            <div className="bg-gray-50 rounded-xl p-3"><p className="text-[11px] text-gray-400 font-semibold">Material at Stock sell price</p><p className="font-black text-gray-900">{val.sell>0 ? sgrBomMoney(val.sell) : '—'}</p></div>
+            <div className="bg-gray-50 rounded-xl p-3"><p className="text-[11px] text-gray-400 font-semibold">This item's selling price</p><p className="font-black text-gray-900">{price>0 ? sgrBomMoney(price) : '—'}</p></div>
+            <div className="bg-gray-50 rounded-xl p-3"><p className="text-[11px] text-gray-400 font-semibold">Materials as % of price</p><p className={`font-black ${price>0&&val.cost/price>0.6?'text-red-600':'text-gray-900'}`}>{price>0 ? Math.round(val.cost/price*100)+'%' : '—'}</p></div>
+          </div>
+        </div>
+        <div className="px-5 py-3 border-t border-gray-100 flex items-center justify-between gap-2 flex-shrink-0">
+          <div>{!readOnly && existing && <button onClick={()=>{ if(window.confirm('Remove the materials set up for this item? Quote lines that use it will be estimated from the description again.')) onRemove(); }} className="text-xs text-red-600 font-semibold hover:underline">Remove materials</button>}</div>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="text-xs border border-gray-200 text-gray-600 rounded-xl px-3 py-2 font-semibold hover:bg-gray-50">{readOnly?'Close':'Cancel'}</button>
+            {!readOnly && <button onClick={()=>onSave(clean)} className="text-xs bg-emerald-500 hover:bg-emerald-600 text-white rounded-xl px-4 py-2 font-bold">✓ Save materials</button>}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function BomSetupPanel({ inventory, quotes, completeProducts, calcSettings, setCalcSettings, user }){
+  const readOnly = !setCalcSettings || sgrIsReadOnlyRole(user && user.role);
+  const who = (user && (user.name || user.email)) || '';
+  const setup = sgrBomSetup(calcSettings, inventory);
+  const [wasteDraft, setWasteDraft] = useState(null);
+  const [specDrafts, setSpecDrafts] = useState({});
+  const [recipeItem, setRecipeItem] = useState(null);
+  const [search, setSearch] = useState('');
+  const [filter, setFilter] = useState('todo');
+  const [showServices, setShowServices] = useState(false);
+  const [limit, setLimit] = useState(40);
+  const stockItems = useMemo(()=>(inventory||[]).filter(sgrBomIsStock).sort((a,b)=>String(a.name).localeCompare(String(b.name))), [inventory]);
+  const usage = useMemo(()=>{
+    const since = new Date(Date.now()-183*864e5).toISOString().slice(0,10), m = {};
+    (quotes||[]).forEach(q=>{ if(sgrBomDateOf(q) < since) return; (q.lines||[]).forEach(l=>{ if(l && l.itemId!==undefined && l.itemId!==null && l.itemId!==''){ const k=String(l.itemId); m[k]=(m[k]||0)+1; } }); });
+    return m;
+  }, [quotes]);
+  const coverage = useMemo(()=>{
+    let ok=0, n=0, q=0;
+    (quotes||[]).forEach(qt=>{ if(sgrBomDateOf(qt) < SGR_BOM_START) return; q++; (qt.lines||[]).forEach(l=>{ const k=sgrBomLineStatus(l, setup, completeProducts).k; if(k==='empty'||k==='service') return; n++; if(k==='bom'||k==='stock') ok++; }); });
+    return { ok, n, q };
+  }, [quotes, setup, completeProducts]);
+  const sellRows = useMemo(()=>{
+    const t = search.trim().toLowerCase();
+    return (inventory||[]).filter(i=>i && i.active!==false && !sgrBomIsStock(i))
+      .filter(i=>showServices || !sgrBomIsServiceItem(i))
+      .map(i=>({ item:i, n:sgrBomRecipeLines(setup, i.id).length, used:usage[String(i.id)]||0 }))
+      .filter(r=> filter==='all' ? true : filter==='done' ? r.n>0 : r.n===0)
+      .filter(r=> !t || (String(r.item.name)+' '+(r.item.sku||'')+' '+(r.item.cat||'')).toLowerCase().indexOf(t)>=0)
+      .sort((a,b)=>b.used-a.used || String(a.item.name).localeCompare(String(b.item.name)));
+  }, [inventory, setup, usage, filter, search, showServices]);
+  const recipeCount = [...setup.recipes.keys()].filter(k=>sgrBomRecipeLines(setup,k).length).length;
+
+  function saveWaste(){
+    const w = {}; Object.keys(SGR_BOM_DEFAULT_WASTE).forEach(k=>{ const v=parseFloat(wasteDraft[k]); w[k] = v>=0 ? v : SGR_BOM_DEFAULT_WASTE[k]; });
+    sgrBomPutRecord(setCalcSettings, { ...(setup.settings||{}), id:SGR_BOM_SETTINGS_ID, name:'Bill of Materials — waste %', waste:w, updatedAt:new Date().toISOString(), updatedBy:who });
+    setWasteDraft(null);
+  }
+  function specDraftOf(item){ return specDrafts[String(item.id)] || sgrBomSpecDraft(setup.specs.get(String(item.id))); }
+  function setSpec(item, f, v){ const id=String(item.id); setSpecDrafts(p=>({ ...p, [id]: { ...specDraftOf(item), [f]:v } })); }
+  function saveSpec(item){
+    const id=String(item.id), d=specDrafts[id]; if(!d) return;
+    sgrBomPutRecord(setCalcSettings, { id:SGR_BOM_SPEC_PREFIX+id, kind:'bom-spec', itemId:id, name:String(item.name||''), ...sgrBomSpecFromDraft(d), updatedAt:new Date().toISOString(), updatedBy:who });
+    setSpecDrafts(p=>{ const n={...p}; delete n[id]; return n; });
+  }
+  function resetSpec(item){
+    const id=String(item.id);
+    sgrBomDropRecord(setCalcSettings, SGR_BOM_SPEC_PREFIX+id);
+    setSpecDrafts(p=>{ const n={...p}; delete n[id]; return n; });
+  }
+  function saveRecipe(item, lines){
+    const id=String(item.id);
+    if(!lines.length) sgrBomDropRecord(setCalcSettings, SGR_BOM_RECIPE_PREFIX+id);
+    else sgrBomPutRecord(setCalcSettings, { id:SGR_BOM_RECIPE_PREFIX+id, kind:'bom-recipe', itemId:id, name:String(item.name||''), lines, updatedAt:new Date().toISOString(), updatedBy:who });
+    setRecipeItem(null);
+  }
+  const iCls = 'border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white text-right focus:ring-2 focus:ring-brand-400 focus:border-brand-400';
+  const wd = wasteDraft;
+  return (
+    <div className="space-y-4">
+      <SjConflictBanner/>
+      <div className="bg-white rounded-2xl border border-gray-200 p-5 space-y-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="min-w-0 max-w-3xl">
+            <h3 className="text-sm font-bold text-gray-800">🧾 Bill of Materials — how quoting works from {new Date(SGR_BOM_START).toLocaleDateString('en-ZA',{day:'numeric',month:'long',year:'numeric'})}</h3>
+            <p className="text-xs text-gray-500 mt-1">Quote by picking inventory items (or Complete Products), with length × width and pieces filled in. Each selling item carries the <strong>Stock</strong> materials one unit of it uses, so the job's <strong>Material List</strong> shows the exact sheets, roll metres and lengths to cut, and <strong>Cost Breakdown → Materials</strong> can be filled from it at Stock cost. A Stock item can also be quoted as it is (selling a sheet or a roll). Jobs from quotes dated before {SGR_BOM_START} keep their old automatic list.</p>
+          </div>
+          <div className="flex gap-3 flex-shrink-0">
+            <div className="bg-gray-50 rounded-xl px-4 py-2 text-center"><p className="text-[11px] text-gray-400 font-semibold">Items with materials</p><p className="text-lg font-black text-gray-900">{recipeCount}</p></div>
+            <div className="bg-gray-50 rounded-xl px-4 py-2 text-center"><p className="text-[11px] text-gray-400 font-semibold">Quote lines since {SGR_BOM_START.slice(5).split('-').reverse().join('/')}</p><p className={`text-lg font-black ${coverage.n&&coverage.ok<coverage.n?'text-amber-600':'text-emerald-600'}`}>{coverage.n ? coverage.ok+' / '+coverage.n : '—'}</p><p className="text-[10px] text-gray-400">on the Bill of Materials</p></div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 text-xs text-gray-600 border-t border-gray-100 pt-3">
+          <span className="font-semibold">Default waste:</span>
+          {wd ? (<>
+            {[['sheet','Sheets (no size on the line)'],['roll','Rolls (added to the length)'],['other','Lengths & each']].map(([k,l])=>(
+              <label key={k} className="flex items-center gap-1">{l}<input type="number" min="0" step="any" value={wd[k]} onChange={e=>setWasteDraft(p=>({...p,[k]:e.target.value}))} className={iCls+' w-14'}/>%</label>
+            ))}
+            <button onClick={()=>setWasteDraft(null)} className="border border-gray-200 rounded-lg px-2 py-1 font-semibold hover:bg-gray-50">Cancel</button>
+            <button onClick={saveWaste} className="bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg px-3 py-1 font-bold">✓ Save</button>
+          </>) : (<>
+            <span>Sheets {setup.waste.sheet}% · Rolls {setup.waste.roll}% · Lengths & each {setup.waste.other}%</span>
+            {!readOnly && <button onClick={()=>setWasteDraft({ sheet:String(setup.waste.sheet), roll:String(setup.waste.roll), other:String(setup.waste.other) })} className="text-brand-500 font-semibold hover:underline">Change</button>}
+          </>)}
+        </div>
+      </div>
+
+      <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-gray-100">
+          <h3 className="text-sm font-bold text-gray-700">1 · Stock material sizes</h3>
+          <p className="text-xs text-gray-400 mt-0.5">Inventory items in category <strong>Stock</strong>, as you buy them. Sizes are read from the names — check them and fill in any that are missing. Cost and sell prices come from the item itself.</p>
+        </div>
+        {stockItems.length===0 ? (
+          <p className="p-5 text-sm text-gray-400">No items in category "Stock" yet.</p>
+        ) : (
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs" style={{minWidth:'900px'}}>
+            <thead>
+              <tr className="text-left font-black text-gray-400 uppercase tracking-wider border-b border-gray-200">
+                <th className="py-2 px-3">Stock item</th>
+                <th className="py-2 pr-2">Type</th>
+                <th className="py-2 pr-2">Size</th>
+                <th className="py-2 pr-2 text-right">Cost</th>
+                <th className="py-2 pr-2 text-right">Cost per m² / m</th>
+                <th className="py-2 pr-2 text-right">Sell per m² / m</th>
+                <th className="py-2 pr-3"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {stockItems.map(item=>{
+                const id=String(item.id), d=specDraftOf(item), dirty=!!specDrafts[id];
+                const spec = dirty ? sgrBomSpecFromDraft(d) : setup.specs.get(id);
+                const info = sgrBomUnitInfo(item, spec);
+                const savedRec = setup.savedSpecs.get(id);
+                const num = (f,ph,w) => <input type="number" min="0" step="any" value={d[f]} disabled={readOnly} onChange={e=>setSpec(item,f,e.target.value)} placeholder={ph} className={iCls+' '+(w||'w-16')}/>;
+                return (
+                  <tr key={id} className={`border-b border-gray-50 align-top ${!info.ok?'bg-red-50/40':''}`}>
+                    <td className="py-2 px-3"><p className="font-semibold text-gray-800">{item.name}</p><p className="text-gray-400">{item.sku||'—'} · {item.unit||'—'}{savedRec?' · size saved':' · size read from name'}</p></td>
+                    <td className="py-2 pr-2">
+                      <select value={d.kind} disabled={readOnly} onChange={e=>setSpec(item,'kind',e.target.value)} className="border border-gray-300 rounded-lg px-2 py-1 text-xs bg-white">
+                        {SGR_BOM_KINDS.map(k=><option key={k.k} value={k.k}>{k.label}</option>)}
+                      </select>
+                    </td>
+                    <td className="py-2 pr-2 whitespace-nowrap">
+                      {d.kind==='sheet' && <span className="inline-flex items-center gap-1">{num('w','W')}×{num('h','L')} mm</span>}
+                      {(d.kind==='roll'||d.kind==='rollm') && <span className="inline-flex flex-wrap items-center gap-1">{num('widthMm','width')} mm wide · print / usable {num('usableMm','= width')} mm{d.kind==='roll'&&<> · {num('lengthM','length','w-14')} m long</>}</span>}
+                      {d.kind==='length' && <span className="inline-flex items-center gap-1">{num('lengthM','length','w-14')} m · price is per
+                        <select value={d.priceIs} disabled={readOnly} onChange={e=>setSpec(item,'priceIs',e.target.value)} className="border border-gray-300 rounded-lg px-1 py-1 text-xs bg-white"><option value="length">length</option><option value="m">metre</option></select></span>}
+                      {d.kind==='each' && <span className="text-gray-400">—</span>}
+                      {!info.ok && <p className="text-red-600 font-semibold mt-0.5">Size needed</p>}
+                    </td>
+                    <td className="py-2 pr-2 text-right whitespace-nowrap">{sgrBomMoney(item.cost)}<p className="text-gray-400">per {info.kind==='sheet'?'sheet':info.kind==='roll'?'roll':info.kind==='rollm'?'m':info.kind==='length'?(spec&&spec.priceIs==='m'?'m':'length'):'each'}</p></td>
+                    <td className="py-2 pr-2 text-right whitespace-nowrap">{info.ok && info.use!=='each' ? sgrBomMoney(info.useCost)+' / '+info.use : '—'}</td>
+                    <td className="py-2 pr-2 text-right whitespace-nowrap">{parseFloat(item.sell)>0 ? (info.ok && info.use!=='each' ? sgrBomMoney(info.useSell)+' / '+info.use : sgrBomMoney(item.sell)) : <span className="text-amber-600">no sell price</span>}</td>
+                    <td className="py-2 pr-3 text-right whitespace-nowrap">
+                      {!readOnly && dirty && <><button onClick={()=>setSpecDrafts(p=>{ const n={...p}; delete n[id]; return n; })} className="text-gray-500 font-semibold hover:underline mr-2">Cancel</button><button onClick={()=>saveSpec(item)} className="bg-emerald-500 hover:bg-emerald-600 text-white rounded-lg px-3 py-1 font-bold">✓ Save</button></>}
+                      {!readOnly && !dirty && savedRec && <button onClick={()=>resetSpec(item)} title="Go back to the size read from the name" className="text-gray-400 hover:text-gray-600 font-semibold hover:underline">Reset</button>}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        )}
+      </div>
+
+      <div className="bg-white rounded-2xl border border-gray-200 overflow-hidden">
+        <div className="px-5 py-4 border-b border-gray-100 space-y-3">
+          <div>
+            <h3 className="text-sm font-bold text-gray-700">2 · Materials per unit sold</h3>
+            <p className="text-xs text-gray-400 mt-0.5">The items you quote, most-quoted first (last 6 months). Set up the ones you use most and the Bill of Materials covers most of your work.</p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <input value={search} onChange={e=>{ setSearch(e.target.value); setLimit(40); }} placeholder="Search items…" className="border border-gray-300 rounded-xl px-3 py-1.5 text-xs w-56"/>
+            {[['todo','No materials yet'],['done','Set up'],['all','All']].map(([k,l])=>(
+              <button key={k} onClick={()=>{ setFilter(k); setLimit(40); }} className={`text-xs font-bold px-3 py-1.5 rounded-xl ${filter===k?'bg-brand-500 text-white':'bg-gray-100 text-gray-600 hover:bg-gray-200'}`}>{l}</button>
+            ))}
+            <label className="flex items-center gap-1 text-xs text-gray-500 ml-1"><input type="checkbox" checked={showServices} onChange={e=>setShowServices(e.target.checked)}/> show labour, installation & services</label>
+          </div>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs" style={{minWidth:'760px'}}>
+            <thead>
+              <tr className="text-left font-black text-gray-400 uppercase tracking-wider border-b border-gray-200">
+                <th className="py-2 px-3">Item</th>
+                <th className="py-2 pr-2 text-right">Quoted</th>
+                <th className="py-2 pr-2 text-right">Price</th>
+                <th className="py-2 pr-2">Materials</th>
+                <th className="py-2 pr-2 text-right">Material cost</th>
+                <th className="py-2 pr-3"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {sellRows.slice(0,limit).map(r=>{
+                const rl = sgrBomRecipeLines(setup, r.item.id);
+                const v = rl.length ? sgrBomRecipeUnitValue(setup, rl) : null;
+                const price = parseFloat(r.item.sell)||0;
+                return (
+                  <tr key={String(r.item.id)} className="border-b border-gray-50 align-top">
+                    <td className="py-2 px-3"><p className="font-semibold text-gray-800 break-words" style={{maxWidth:'420px'}}>{String(r.item.name||'').split('\n')[0].slice(0,140)}</p><p className="text-gray-400">{r.item.sku||'—'} · {r.item.cat||'—'} · per {r.item.unit||'unit'}</p></td>
+                    <td className="py-2 pr-2 text-right text-gray-600">{r.used||'—'}</td>
+                    <td className="py-2 pr-2 text-right whitespace-nowrap">{price>0?sgrBomMoney(price):'—'}</td>
+                    <td className="py-2 pr-2">{rl.length ? <span className="text-emerald-700 font-semibold">✓ {rl.map(x=>{ const si=sgrBomStockInfo(setup,x.stockId); return si ? (si.item.sku||String(si.item.name).slice(0,18)) : ''; }).join(' + ')}</span> : <span className="text-gray-400">—</span>}</td>
+                    <td className="py-2 pr-2 text-right whitespace-nowrap">{v ? <>{sgrBomMoney(v.cost)}{price>0&&<p className={v.cost/price>0.6?'text-red-600':'text-gray-400'}>{Math.round(v.cost/price*100)}% of price</p>}</> : '—'}</td>
+                    <td className="py-2 pr-3 text-right"><button onClick={()=>setRecipeItem(r.item)} className={`text-xs font-bold px-3 py-1.5 rounded-lg whitespace-nowrap ${rl.length?'border border-gray-200 text-gray-700 hover:bg-gray-50':'bg-brand-500 hover:bg-brand-600 text-white'}`}>{readOnly ? 'View' : rl.length ? '✏️ Edit' : '🧾 Set materials'}</button></td>
+                  </tr>
+                );
+              })}
+              {sellRows.length===0 && <tr><td colSpan={6} className="py-6 text-center text-gray-400">Nothing to show.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+        {sellRows.length>limit && <div className="px-5 py-3 border-t border-gray-100"><button onClick={()=>setLimit(l=>l+60)} className="text-brand-500 text-xs font-semibold hover:underline">Show more ({sellRows.length-limit} more)</button></div>}
+      </div>
+
+      {recipeItem && <BomRecipeModal item={recipeItem} setup={setup} stockItems={stockItems} readOnly={readOnly}
+        onSave={lines=>saveRecipe(recipeItem, lines)} onRemove={()=>saveRecipe(recipeItem, [])} onClose={()=>setRecipeItem(null)}/>}
+    </div>
+  );
+}
+
+function InventoryPage({ inventory, setInventory, suppliers, user, completeProducts, setCompleteProducts, quotes, setQuotes, companies, logoDataUrl, quickRates, setQuickRates, calcSettings, setCalcSettings }) {
   const isAdmin = true; // Assistant has full view + edit access to Inventory, same as admin
   const [invSubTab,     setInvSubTab]     = useState('stock'); // 'stock' | 'products'
   const [showImport,    setShowImport]    = useState(false);
@@ -29514,7 +30309,7 @@ function InventoryPage({ inventory, setInventory, suppliers, user, completeProdu
 
       {/* Sub-tab toggle */}
       <div className="flex gap-1 bg-gray-100 rounded-2xl p-1 w-fit">
-        {[{k:'stock',label:'📦 Stock Items'},{k:'products',label:'🏷 Complete Products'},{k:'quickrates',label:'⚡ Quick Rates'}].map(({k,label})=>(
+        {[{k:'stock',label:'📦 Stock Items'},{k:'products',label:'🏷 Complete Products'},{k:'quickrates',label:'⚡ Quick Rates'},{k:'bom',label:'🧾 Bill of Materials'}].map(({k,label})=>(
           <button key={k} onClick={()=>setInvSubTab(k)}
             className={`text-xs font-bold px-4 py-2 rounded-xl transition-all ${invSubTab===k?'bg-white text-gray-900 shadow-sm':'text-gray-500 hover:text-gray-700'}`}>
             {label}
@@ -29837,6 +30632,7 @@ function InventoryPage({ inventory, setInventory, suppliers, user, completeProdu
       </>)}
 
       {/* ═══════════════ QUICK RATES TAB ═══════════════ */}
+      {invSubTab==='bom'&&<BomSetupPanel inventory={inventory} quotes={quotes} completeProducts={completeProducts} calcSettings={calcSettings} setCalcSettings={setCalcSettings} user={user}/>}
       {invSubTab==='quickrates'&&(
         <QuickRatesPanel
           quickRates={quickRates||[]}
@@ -36674,14 +37470,14 @@ function App() {
 
   const pageMap = {
     dashboard:   <DashboardPage   jobs={_cv.jobs} quotes={_cv.quotes} inventory={inventory} companies={companies} user={user} logoDataUrl={brandingLogo} accInvoices={_cv.accInvoices} creditNotes={creditNotes}/>,
-    sales:       <QuotesPage      quoteFollowUps={quoteFollowUps} setQuoteFollowUps={setQuoteFollowUps} quotes={_cv.quotes} setQuotes={setQuotes} inventory={inventory} setInventory={setInventory} companies={companies} user={user} jobs={_cv.jobs} setJobs={setJobs} customers={customers} setCustomers={setCustomers} logoDataUrl={brandingLogo} setLogoDataUrl={brandingLogoSetter} savedCalcs={savedCalcs} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} quickRates={quickRates} accInvoices={_cv.accInvoices} setAccInvoices={setAccInvoices} onJobCreated={(jobId)=>{ setHighlightJobId(jobId); setPage('jobs'); }} initialOpen={salesOpen} onInitialOpenHandled={()=>setSalesOpen(null)} onJobPaymentsClosed={returnFromJobPayments} creditNotes={creditNotes} setCreditNotes={setCreditNotes} onOpenCustomer={openCustomerRecord} onOpenJob={openJobRecord} forceSaveSections={forceSaveSections}/>,
+    sales:       <QuotesPage      calcSettings={calcSettings} quoteFollowUps={quoteFollowUps} setQuoteFollowUps={setQuoteFollowUps} quotes={_cv.quotes} setQuotes={setQuotes} inventory={inventory} setInventory={setInventory} companies={companies} user={user} jobs={_cv.jobs} setJobs={setJobs} customers={customers} setCustomers={setCustomers} logoDataUrl={brandingLogo} setLogoDataUrl={brandingLogoSetter} savedCalcs={savedCalcs} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} quickRates={quickRates} accInvoices={_cv.accInvoices} setAccInvoices={setAccInvoices} onJobCreated={(jobId)=>{ setHighlightJobId(jobId); setPage('jobs'); }} initialOpen={salesOpen} onInitialOpenHandled={()=>setSalesOpen(null)} onJobPaymentsClosed={returnFromJobPayments} creditNotes={creditNotes} setCreditNotes={setCreditNotes} onOpenCustomer={openCustomerRecord} onOpenJob={openJobRecord} forceSaveSections={forceSaveSections}/>,
     customers:   <CustomersPage   customers={customers} setCustomers={setCustomers} quotes={_cv.quotes} jobs={_cv.jobs} accInvoices={_cv.accInvoices} companies={companies} user={user} logoDataUrl={brandingLogo} onOpenQuote={openQuoteRecord} onOpenInvoice={openManualInvoiceRecord} onOpenJob={openJobRecord} onOpenStatement={openStatementForContact} openCustomerId={openCustomerId} onOpenCustomerHandled={()=>setOpenCustomerId(null)}/>,
     assets:      <AssetsPage      assets={assets} setAssets={setAssets} forceSaveSections={forceSaveSections} companies={companies} employees={employees} suppliers={suppliers}/>,
-    jobs:        <JobsPage        jobs={_cv.jobs} setJobs={setJobs} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} user={user} entityFilter={entityFilter} setEntityFilter={setEntityFilter} logoDataUrl={brandingLogo} highlightJobId={highlightJobId} onHighlightCleared={()=>setHighlightJobId(null)} proposedProjects={proposedProjects} setProposedProjects={setProposedProjects} forceSaveSections={forceSaveSections} accInvoices={_cv.accInvoices} customers={customers} onOpenQuote={openQuoteRecord} onOpenInvoice={openJobInvoiceRecord} onOpenJobPayments={openJobPaymentsRecord} onOpenCustomer={openCustomerRecord} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} inventory={inventory} completeProducts={completeProducts}/>,
+    jobs:        <JobsPage        jobs={_cv.jobs} setJobs={setJobs} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} user={user} entityFilter={entityFilter} setEntityFilter={setEntityFilter} logoDataUrl={brandingLogo} highlightJobId={highlightJobId} onHighlightCleared={()=>setHighlightJobId(null)} proposedProjects={proposedProjects} setProposedProjects={setProposedProjects} forceSaveSections={forceSaveSections} accInvoices={_cv.accInvoices} customers={customers} onOpenQuote={openQuoteRecord} onOpenInvoice={openJobInvoiceRecord} onOpenJobPayments={openJobPaymentsRecord} onOpenCustomer={openCustomerRecord} purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} inventory={inventory} completeProducts={completeProducts} calcSettings={calcSettings}/>,
     calculators:     <CalculatorsPage savedCalcs={savedCalcs} setSavedCalcs={setSavedCalcs} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} inventory={inventory} setInventory={setInventory} calcMaterials={calcMaterials} setCalcMaterials={setCalcMaterials} calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>,
-    purchase_orders: <PurchaseOrdersPage purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} user={user} jobs={_cv.jobs} quotes={_cv.quotes} inventory={inventory} completeProducts={completeProducts} materialOrders={materialOrders} setMaterialOrders={setMaterialOrders}/>,
+    purchase_orders: <PurchaseOrdersPage purchaseOrders={purchaseOrders} setPurchaseOrders={setPurchaseOrders} suppliers={suppliers} user={user} jobs={_cv.jobs} quotes={_cv.quotes} inventory={inventory} completeProducts={completeProducts} materialOrders={materialOrders} setMaterialOrders={setMaterialOrders} calcSettings={calcSettings}/>,
     suppliers:   <SuppliersPage   suppliers={suppliers} setSuppliers={setSuppliers}/>,
-    inventory:   <InventoryPage   inventory={inventory} setInventory={setInventory} suppliers={suppliers} user={user} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} logoDataUrl={brandingLogo} quickRates={quickRates} setQuickRates={setQuickRates}/>,
+    inventory:   <InventoryPage   inventory={inventory} setInventory={setInventory} suppliers={suppliers} user={user} completeProducts={completeProducts} setCompleteProducts={setCompleteProducts} quotes={_cv.quotes} setQuotes={setQuotes} companies={companies} logoDataUrl={brandingLogo} quickRates={quickRates} setQuickRates={setQuickRates} calcSettings={calcSettings} setCalcSettings={setCalcSettings}/>,
     imports:     <ImportsPage savedImports={savedImports} setSavedImports={setSavedImports} utLogoDataUrl={utLogoDataUrl} setUtLogoDataUrl={setUtLogoDataUrl}/>,
     reports:     <ReportsPage     jobs={_cv.jobs} quotes={_cv.quotes} accInvoices={_cv.accInvoices} companies={companies} user={user} logoDataUrl={brandingLogo} customers={customers} creditNotes={creditNotes}/>,
     accounting:  <AccountingPage rawCustomerSources={{ accInvoices, jobs }} jobs={_cv.jobs} setJobs={setJobs} quotes={_cv.quotes} bankTxns={bankTxns} setBankTxns={setBankTxns} chartOfAccounts={chartOfAccounts} setChartOfAccounts={setChartOfAccounts} accInvoices={_cv.accInvoices} setAccInvoices={setAccInvoices} accBills={accBills} setAccBills={setAccBills} creditNotes={creditNotes} setCreditNotes={setCreditNotes} suppliers={suppliers} customers={customers} companies={companies} logoDataUrl={brandingLogo} user={user} onOpenJob={openJobRecord} onOpenQuote={openQuoteRecord} onOpenCustomer={openCustomerRecord} onOpenJobPayments={openJobPaymentsRecord} initialStatementContact={accountingOpen&&accountingOpen.contact} onInitialStatementHandled={()=>setAccountingOpen(null)} forceSaveSections={forceSaveSections}/>,
