@@ -26079,9 +26079,86 @@ function sjVehicleChecked(v){
   if(v.starter && !v.saved) return false;
   return v.checked===undefined ? true : !!v.checked;
 }
-// Spec-sheet links for double-checking a vehicle (open in a new tab — nothing is fetched).
-function sjCarsCoZaUrl(v){ return 'https://www.google.com/search?q='+encodeURIComponent('site:cars.co.za '+sjVehicleLabel(v)+' specifications length width height'); }
-function sjWebSpecUrl(v){ return 'https://www.google.com/search?q='+encodeURIComponent(sjVehicleLabel(v)+' South Africa dimensions length width height mm'); }
+// ── AI help for a vehicle's sizes (2026-12-03) ─────────────────────────────
+// No AI service is called from the dashboard (that would need a paid API key on the server).
+// The question is built here from Make, Model, Year and Body type and opened in the user's
+// own AI app (ChatGPT / Claude) in a new tab, after asking permission once per browser. The
+// user pastes the answer back and sjParseAiVehicle reads the overall size and the panel sizes.
+// Panel sizes are stored on the vehicle as panelSizes { [panel name]: { w, h } } and used by
+// sjVehicleFromDims for every package (measured sizes saved in the calculator still win).
+const SJ_AI_APPS = [
+  { id:'chatgpt', label:'ChatGPT', url: q => 'https://chatgpt.com/?q='+encodeURIComponent(q) },
+  { id:'claude',  label:'Claude',  url: q => 'https://claude.ai/new?q='+encodeURIComponent(q) },
+];
+function sjAiVehiclePrompt(v){
+  const bt = SJ_BODY_TYPES[v && v.body] || SJ_BODY_TYPES.hatch;
+  const label = sjVehicleLabel(v||{});
+  const names = bt.panels.map(x=>'- '+x[0]+(x[3]>1 ? ' (give ONE of the pair)' : '')).join('\n');
+  return [
+    'I run a vehicle signage, wrap and PPF business in South Africa and I am quoting on a '+label+' (South African spec, body: '+bt.label+').',
+    "Please search the web (the manufacturer's South African spec sheet or Cars.co.za first) and give me:",
+    '1. The overall exterior size in millimetres: length, width WITHOUT mirrors, and height.',
+    '2. The flat size in millimetres of each panel below: the widest width x the tallest height, measured along the curve of the panel the way a wrap installer measures it. If no published figure exists, give your best estimate from the vehicle\'s proportions.',
+    names,
+    '',
+    'Reply in exactly this format, one item per line, whole millimetres, no thousands separators, using the panel names exactly as written above:',
+    'OVERALL: L=0000; W=0000; H=0000',
+    'PANEL: <panel name> | <width mm> | <height mm>',
+    'SOURCE: <where the overall size came from>',
+    'NOTE: <anything I should check, e.g. which panel sizes are estimates>',
+  ].join('\n');
+}
+// "4 275", "4,275", "4.275" and "4275 mm" all read as 4275.
+function sjAiNum(s){
+  let t = String(s||'').replace(/mm/gi,'').replace(/[\s ']/g,'');
+  if(/^\d{1,2}[.,]\d{3}$/.test(t)) t = t.replace(/[.,]/,'');
+  t = t.replace(/,/g,'.').replace(/\.+$/,'');
+  const n = parseFloat(t);
+  return isFinite(n) ? n : 0;
+}
+function sjParseAiVehicle(text, body){
+  const out = { L:0, W:0, H:0, panels:{}, found:[], missing:[], ignored:[], source:'' };
+  const raw = String(text||'');
+  const lines = raw.split(/\r?\n/);
+  const NUM = "([0-9][0-9 \\t\\u00a0.,']*)";
+  const ov = lines.find(l=>/overall/i.test(l) && /\bL\s*[=:]/i.test(l)) || '';
+  const fromOv = k => { const m = ov.match(new RegExp('\\b'+k+'\\s*[=:]\\s*'+NUM,'i')); return m ? sjAiNum(m[1]) : 0; };
+  const grab = w => { const m = raw.match(new RegExp('\\b'+w+'\\b[^0-9\\n|]{0,40}'+NUM,'i')); return m ? sjAiNum(m[1]) : 0; };
+  out.L = fromOv('L') || grab('length');
+  out.W = fromOv('W') || grab('width');
+  out.H = fromOv('H') || grab('height');
+  const bt = SJ_BODY_TYPES[body] || SJ_BODY_TYPES.hatch;
+  const norm = s => String(s||'').toLowerCase().replace(/\(.*?\)/g,' ').replace(/[^a-z0-9]+/g,' ').trim();
+  const targets = bt.panels.map(x=>({ name:x[0], n:norm(x[0]) }));
+  lines.forEach(l0=>{
+    let l = String(l0).replace(/\*\*/g,'').replace(/^\s*(?:[-*•]|\d+[.)])\s+/,'').trim();
+    if(!l || /^(overall|source|note)\b/i.test(l)) return;
+    l = l.replace(/^panel\s*:\s*/i,'');
+    let name='', w=0, h=0;
+    if(l.indexOf('|')!==-1){
+      const cells = l.split('|').map(c=>c.trim()).filter(Boolean);
+      if(cells.length<3) return;
+      name = cells[0];
+      const nums = cells.slice(1).map(sjAiNum).filter(n=>n>0);
+      w = nums[0]||0; h = nums[1]||0;
+    } else {
+      const m = l.match(/^(.+?)\s*[:=–—-]\s*([0-9][0-9 .,']*)\s*(?:mm)?\s*(?:x|×|\*|by)\s*([0-9][0-9 .,']*)/i);
+      if(!m) return;
+      name = m[1]; w = sjAiNum(m[2]); h = sjAiNum(m[3]);
+    }
+    const n = norm(name);
+    if(!n || !(w>0) || !(h>0) || /^(panel|panel name|name)$/.test(n)) return;
+    const t = targets.find(x=>x.n===n) || targets.filter(x=>n.indexOf(x.n+' ')===0).sort((a,b)=>b.n.length-a.n.length)[0];
+    if(!t){ out.ignored.push(name.trim()); return; }
+    if(w<50 || h<50 || w>8000 || h>8000){ out.ignored.push(name.trim()+' (size looks wrong)'); return; }
+    if(!out.panels[t.name]) out.found.push(t.name);
+    out.panels[t.name] = { w:Math.round(w), h:Math.round(h) };
+  });
+  out.missing = targets.filter(x=>!out.panels[x.name]).map(x=>x.name);
+  const sm = raw.match(/^\s*\**SOURCE\**\s*:\s*(.+)$/im);
+  out.source = sm ? sm[1].trim().slice(0,200) : '';
+  return out;
+}
 function sjSlug(s){ return String(s||'').trim().toLowerCase().replace(/&/g,' and ').replace(/[^a-z0-9]+/g,'-').replace(/^-+|-+$/g,''); }
 function sjVehicleKey(make, model, year){ return [sjSlug(make), sjSlug(model), sjSlug(year)].filter(Boolean).join('_'); }
 function sjVehicleLabel(v){ return [v.make, v.model, v.year].map(x=>String(x||'').trim()).filter(Boolean).join(' '); }
@@ -26118,7 +26195,11 @@ function sjVehicleFromDims(lk, pkg){
   const r10 = n => Math.max(10, Math.round(n/10)*10);
   const flag = { half:'h', full:'f', colour:'c', ppf:'p', bikini:'b' }[p.id];
   const src = p.id==='lettering' ? bt.letters : bt.panels.filter(x=>x[4].indexOf(flag)!==-1);
-  const lines = src.map(([n,fw,fh,q])=>({ desc:n, w:String(r10(fw(d))), h:String(r10(fh(d))), qty:String(q) }));
+  // Panel sizes from an AI answer (panelSizes) replace the worked-out size of that panel.
+  const ps = p.id!=='lettering' && lk && lk.panelSizes && typeof lk.panelSizes==='object' ? lk.panelSizes : null;
+  const lines = src.map(([n,fw,fh,q])=>{ const a = ps && ps[n]; return a && sjNum(a.w)>0 && sjNum(a.h)>0
+    ? { desc:n, w:String(Math.round(sjNum(a.w))), h:String(Math.round(sjNum(a.h))), qty:String(q), ai:true }
+    : { desc:n, w:String(r10(fw(d))), h:String(r10(fh(d))), qty:String(q) }; });
   // Hours: the matching preset's hours, production and fitting scaled by the area to cover.
   const base = sjVehiclePreset(bt.base, p.id, null);
   const area = ls => ls.reduce((s,l)=>s + sjNum(l.w)*sjNum(l.h)*Math.max(1,Math.round(sjNum(l.qty)))/1e6, 0);
@@ -26761,12 +26842,14 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
   const [f, setF] = useState(()=>({ make:'', model:'', year:'', body:'hatch', L:'', W:'', H:'', auto:'', manual:false, checked:false, checkedAt:'', ...(initial||{}) }));
   const [p, setP] = useState(pkg || 'full');
   const [remember, setRemember] = useState(true);
+  const [aiText, setAiText] = useState('');
+  const [aiMsg, setAiMsg] = useState(null);
   const set = (k,v) => setF(prev=>({ ...prev, [k]:v, ...(['body','L','W','H'].includes(k) ? { manual:true } : {}) }));
   const lib = sjVehicleLibrary(vs);
   const q = (f.make+' '+f.model).trim().toLowerCase();
   const words = q.split(/\s+/).filter(Boolean);
   const matches = words.length ? lib.filter(v=>{ const t=sjVehicleLabel(v).toLowerCase(); return words.every(w=>t.includes(w)); }) : lib;
-  const fromList = v => ({ body:v.body, L:String(v.L), W:String(v.W), H:String(v.H), overrides:v.overrides, auto:v.key, manual:false, checked:sjVehicleChecked(v), checkedAt:v.checkedAt||'' });
+  const fromList = v => ({ body:v.body, L:String(v.L), W:String(v.W), H:String(v.H), overrides:v.overrides, panelSizes:v.panelSizes, auto:v.key, ai:false, manual:false, checked:sjVehicleChecked(v), checkedAt:v.checkedAt||'' });
   const pick = v => setF(prev=>({ ...prev, make:v.make, model:v.model, year:v.year||'', ...fromList(v) }));
   // Fill the sizes in automatically while a make / model is typed (not on first open with the current vehicle).
   const q0 = useRef(q);
@@ -26775,13 +26858,13 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
     q0.current = null;
     setF(prev=>{
       if(prev.manual) return prev;
-      if(!words.length || !matches.length) return prev.auto ? { ...prev, auto:'', L:'', W:'', H:'', overrides:undefined, checked:false, checkedAt:'' } : prev;
+      if(!words.length || !matches.length) return prev.auto ? { ...prev, auto:'', L:'', W:'', H:'', overrides:undefined, panelSizes:undefined, ai:false, checked:false, checkedAt:'' } : prev;
       if(prev.auto && matches.some(m=>m.key===prev.auto)) return prev;
       return { ...prev, ...fromList(matches[0]) };
     });
   }, [q]);
   const src = f.auto ? lib.find(v=>v.key===f.auto) : null;
-  const needsCheck = !!f.auto;
+  const needsCheck = !!f.auto || !!f.ai;
   const best = !f.auto && f.manual && matches.length && words.length ? matches[0] : null;
   const err = sjCheckDims(f);
   const canLink = f.make.trim() && f.model.trim();
@@ -26790,6 +26873,37 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
   function removeSaved(v){
     if(!window.confirm('Remove '+sjVehicleLabel(v)+' from My vehicles?')) return;
     setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; libr[v.key] = { ...libr[v.key], removed:true, updatedAt:new Date().toISOString() }; return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
+  }
+  // ── Ask AI: the question is opened in the user's own AI app; the answer is pasted back here.
+  const aiPrompt = canLink ? sjAiVehiclePrompt({ make:f.make.trim(), model:f.model.trim(), year:String(f.year||'').trim(), body:f.body }) : '';
+  function copyText(t){ try{ if(navigator.clipboard && navigator.clipboard.writeText) return navigator.clipboard.writeText(t); }catch(e){} return Promise.reject(new Error('no clipboard')); }
+  function askAi(e, app){
+    if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); return; }
+    let ok = false; try{ ok = localStorage.getItem('sj-ai-ok')==='1'; }catch(x){}
+    if(!ok){
+      if(!window.confirm('Open '+app.label+' in a new tab with the question already typed in?\n\nOnly the make, model, year and body type ('+sjVehicleLabel(f)+') are sent to '+app.label+' — no customer or price details. You may need to sign in to '+app.label+'.\n\nWhen it answers, copy the whole reply and paste it into the box here.\n\n(You are asked this once on this computer.)')){ e.preventDefault(); return; }
+      try{ localStorage.setItem('sj-ai-ok','1'); }catch(x){}
+    }
+    copyText(aiPrompt).catch(()=>{});
+    setAiMsg({ bad:false, text:app.label+' opened in a new tab (the question is also copied, in case it is not typed in for you). Copy its whole answer and paste it below.' });
+  }
+  function copyPrompt(){
+    if(!canLink) return alert('Type the make and model first.');
+    copyText(aiPrompt).then(()=>setAiMsg({ bad:false, text:'Question copied — paste it into any AI app (Gemini, Copilot, …), then paste its answer below.' }))
+      .catch(()=>setAiMsg({ bad:true, text:'Could not copy — open “See the question” and copy it from there.' }));
+  }
+  function applyAi(){
+    const r = sjParseAiVehicle(aiText, f.body);
+    const hasOv = r.L>0 && r.W>0 && r.H>0, nP = r.found.length;
+    if(!hasOv && !nP) return setAiMsg({ bad:true, text:'Could not read any sizes from that answer. Paste the whole reply — it should have a line starting “OVERALL: L=…” and lines starting “PANEL:”.' });
+    const dimErr = hasOv ? sjCheckDims(r) : '';
+    if(dimErr) return setAiMsg({ bad:true, text:'The overall size in the answer looks wrong ('+r.L+' × '+r.W+' × '+r.H+'): '+dimErr+'. Ask the AI again for millimetres.' });
+    setF(prev=>({ ...prev, ...(hasOv ? { L:String(Math.round(r.L)), W:String(Math.round(r.W)), H:String(Math.round(r.H)) } : {}),
+      ...(nP ? { panelSizes: r.panels } : {}), auto:'', ai:true, source:'ai', manual:true, checked:false, checkedAt:'' }));
+    const total = r.found.length + r.missing.length;
+    setAiMsg({ bad:false, text:'✓ Read from the AI answer: '+(hasOv ? 'overall '+Math.round(r.L)+' × '+Math.round(r.W)+' × '+Math.round(r.H)+' mm' : 'no overall size (type it in)')+
+      '; '+nP+' of '+total+' panel sizes'+(nP && r.missing.length ? ' (worked out from the overall size: '+r.missing.join(', ')+')' : '')+
+      (r.ignored.length ? '. Not used: '+r.ignored.join(', ') : '')+(r.source ? '. Source: '+r.source : '')+'. Check them before you quote.' });
   }
   function fill(){
     if(err) return;
@@ -26802,10 +26916,11 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
     const checked = needsCheck ? !!f.checked : true;
     const checkedAt = checked ? (f.checkedAt || new Date().toISOString()) : '';
     const source = !needsCheck ? 'manual' : !src ? (f.source || 'sa-list') : (src.starter && !src.saved ? 'sa-list' : (src.source || 'saved'));
-    const lk = { key, make, model, year, body:f.body, L:sjNum(f.L), W:sjNum(f.W), H:sjNum(f.H), checked, checkedAt, source, overrides: (existing && !existing.removed && existing.overrides) || f.overrides || undefined };
+    const lk = { key, make, model, year, body:f.body, L:sjNum(f.L), W:sjNum(f.W), H:sjNum(f.H), checked, checkedAt, source, overrides: (existing && !existing.removed && existing.overrides) || f.overrides || undefined,
+      panelSizes: f.panelSizes!==undefined ? f.panelSizes : ((existing && !existing.removed && existing.panelSizes) || undefined) };
     if(remember){
       setCalcSettings(prev=>{ const cur = sjVehicleSettingsFrom(prev); const libr = { ...(cur.library||{}) }; const old = libr[key] && !libr[key].removed ? libr[key] : {};
-        libr[key] = { ...old, key, make:lk.make, model:lk.model, year:lk.year, body:lk.body, L:lk.L, W:lk.W, H:lk.H, checked:lk.checked, checkedAt:lk.checkedAt, source:lk.source, removed:false, updatedAt:new Date().toISOString() };
+        libr[key] = { ...old, key, make:lk.make, model:lk.model, year:lk.year, body:lk.body, L:lk.L, W:lk.W, H:lk.H, checked:lk.checked, checkedAt:lk.checkedAt, source:lk.source, ...(lk.panelSizes!==undefined ? { panelSizes: lk.panelSizes } : {}), removed:false, updatedAt:new Date().toISOString() };
         return sjUpsertSetting(prev, { ...cur, library: libr, updatedAt:new Date().toISOString() }); });
     }
     onFill(lk, p);
@@ -26817,7 +26932,7 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
       <div className="bg-white rounded-2xl shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b">
           <div><h2 className="text-lg font-bold text-gray-800">🔎 Vehicle lookup</h2>
-            <p className="text-xs text-gray-500">Type the make and model — the sizes fill in automatically from the South African vehicle list ({SJ_STARTER_VEHICLES.length} models) and every panel is worked out for you. Auto-filled sizes stay marked “not checked” until you confirm them.</p></div>
+            <p className="text-xs text-gray-500">Type the make and model — the sizes fill in automatically from the South African vehicle list ({SJ_STARTER_VEHICLES.length} models) and every panel is worked out for you, or ask AI for the overall and panel sizes. Auto-filled sizes stay marked “not checked” until you confirm them.</p></div>
           <button onClick={onClose} className="text-gray-400 hover:text-gray-600 text-2xl leading-none">×</button>
         </div>
         <div className="overflow-y-auto flex-1 p-6 grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -26830,7 +26945,7 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
             <div className="border border-gray-200 rounded-xl overflow-hidden">
               <p className="bg-gray-50 px-3 py-1.5 text-[11px] font-black text-gray-500 uppercase tracking-wide border-b">My vehicles & South African list {words.length?'· matching':''}</p>
               <div className="max-h-44 overflow-y-auto divide-y">
-                {matches.length===0 && <p className="px-3 py-3 text-xs text-gray-400">Not in the list yet — check a spec sheet below and type the sizes; the vehicle is remembered once you fill it in.</p>}
+                {matches.length===0 && <p className="px-3 py-3 text-xs text-gray-400">Not in the list yet — ask AI below (or type the sizes); the vehicle is remembered once you fill it in.</p>}
                 {matches.map(v=>(
                   <div key={v.key} className={'flex items-center justify-between gap-2 px-3 py-1.5 hover:bg-blue-50 '+(f.auto===v.key?'bg-amber-50':'')}>
                     <button onClick={()=>pick(v)} className="text-left text-xs flex-1 min-w-0"><span className="font-bold text-gray-800">{sjVehicleLabel(v)}</span> <span className="text-gray-400">· {(SJ_BODY_TYPES[v.body]||{}).label} · {v.L} × {v.W} × {v.H} mm</span>{v.saved && <span className="ml-1 text-[10px] font-bold text-blue-700 bg-blue-50 border border-blue-200 rounded px-1">saved</span>}{sjVehicleChecked(v) ? <span className="ml-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1">✓ checked</span> : <span className="ml-1 text-[10px] font-bold text-amber-700 bg-amber-50 border border-amber-200 rounded px-1">not checked</span>}{v.overrides && Object.keys(v.overrides).length>0 && <span className="ml-1 text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded px-1">measured sizes</span>}</button>
@@ -26838,14 +26953,24 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
                   </div>))}
               </div>
             </div>
-            <div className="bg-blue-50 border border-blue-200 rounded-xl p-3 text-xs text-blue-900 space-y-2">
-              <p><strong>Not listed, or want to double-check?</strong> Open a spec sheet, find <em>Length, Width</em> (without mirrors) and <em>Height</em>, and type or compare them on the right.</p>
+            <div className="bg-violet-50 border border-violet-200 rounded-xl p-3 text-xs text-violet-900 space-y-2">
+              <p><strong>🤖 Ask AI for the sizes</strong> — uses the Make, Model, Year and Body type you entered. Your AI app looks up the overall size and every panel size; paste its answer below and the calculator is filled in.</p>
               <div className="flex flex-wrap gap-2">
-                <a href={canLink ? sjCarsCoZaUrl(src || f) : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>{ if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); } }} className={'rounded-lg px-3 py-1.5 font-bold text-white '+(canLink?'bg-blue-700 hover:bg-blue-800':'bg-blue-300 cursor-not-allowed')}>Cars.co.za specs (SA) ↗</a>
-                <a href={canLink ? sjWebSpecUrl(src || f) : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>{ if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); } }} className="rounded-lg px-3 py-1.5 font-bold bg-white border border-blue-300 text-blue-800">Search the web ↗</a>
+                {SJ_AI_APPS.map(app=>(
+                  <a key={app.id} href={canLink ? app.url(aiPrompt) : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>askAi(e, app)} className={'rounded-lg px-3 py-1.5 font-bold text-white '+(canLink?'bg-violet-700 hover:bg-violet-800':'bg-violet-300 cursor-not-allowed')}>🤖 Ask {app.label} ↗</a>))}
+                <button onClick={copyPrompt} disabled={!canLink} className="rounded-lg px-3 py-1.5 font-bold bg-white border border-violet-300 text-violet-800 disabled:opacity-40">📋 Copy question (any AI app)</button>
                 <a href={canLink ? sjCarExpertUrl((src||f).make, (src||f).model, (src||f).year) : undefined} target="_blank" rel="noopener noreferrer" onClick={e=>{ if(!canLink){ e.preventDefault(); alert('Type the make and model first.'); } }} className="rounded-lg px-3 py-1.5 font-bold bg-white border border-blue-300 text-blue-800">CarExpert (AU) ↗</a>
               </div>
-              <p className="text-[11px] text-blue-700">Cars.co.za lists the South African spec of each derivative; CarExpert is Australian, so a South-Africa-only model may not be there.</p>
+              {canLink && <details><summary className="cursor-pointer text-[11px] font-semibold text-violet-700">See the question</summary>
+                <textarea readOnly value={aiPrompt} rows={8} className="mt-1 w-full border border-violet-200 rounded-lg px-2 py-1 text-[11px] font-mono bg-white" onFocus={e=>e.target.select()}/></details>}
+              <div><label className={lCls}>Paste the AI's answer here</label>
+                <textarea value={aiText} onChange={e=>{ setAiText(e.target.value); setAiMsg(null); }} rows={5} className="w-full border border-violet-200 rounded-lg px-2 py-1 text-[11px] font-mono bg-white" placeholder={'OVERALL: L=4275; W=1765; H=1535\nPANEL: Bonnet | 1450 | 1200\nPANEL: Front bumper | 1900 | 600\n…'}/></div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button onClick={applyAi} disabled={!aiText.trim()} className="rounded-lg px-3 py-1.5 font-bold bg-violet-700 hover:bg-violet-800 text-white disabled:opacity-40">Use these sizes</button>
+                {f.panelSizes && <button onClick={()=>{ setF(prev=>({ ...prev, panelSizes:null })); setAiMsg({ bad:false, text:'AI panel sizes removed — panels are worked out from the overall size again.' }); }} className="underline text-violet-700">remove AI panel sizes</button>}
+              </div>
+              {aiMsg && <p className={'font-semibold '+(aiMsg.bad?'text-red-600':'text-emerald-700')}>{aiMsg.text}</p>}
+              <p className="text-[11px] text-violet-700">Only the make, model, year and body type go to the AI app — no customer or price details. AI answers can be wrong, so the sizes stay marked “not checked” until you confirm them. Measured sizes you save in the calculator always win.</p>
             </div>
           </div>
           <div className="space-y-4">
@@ -26858,8 +26983,8 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
             {err && (f.L||f.W||f.H) && <p className="text-xs text-red-600 font-semibold">⚠ {err}</p>}
             {needsCheck && (
               <div className={'rounded-xl border p-3 text-xs space-y-2 '+(f.checked?'bg-emerald-50 border-emerald-200 text-emerald-900':'bg-amber-50 border-amber-300 text-amber-900')}>
-                <p><strong>{f.checked ? '✓ Sizes checked' : '⚠ Filled in automatically — not checked yet'}</strong>{src ? <> · from {src.saved ? 'My vehicles' : 'the South African vehicle list'}: {sjVehicleLabel(src)} ({src.L} × {src.W} × {src.H} mm)</> : null}{f.manual ? ' — edited by you' : ''}.</p>
-                {!f.checked && <p>Trims and model years differ — compare the length, width and height with the spec sheet (links on the left) or measure the vehicle, and correct them if needed.</p>}
+                <p><strong>{f.checked ? '✓ Sizes checked' : '⚠ Filled in automatically — not checked yet'}</strong>{src ? <> · from {src.saved ? 'My vehicles' : 'the South African vehicle list'}: {sjVehicleLabel(src)} ({src.L} × {src.W} × {src.H} mm)</> : f.ai ? ' · from the AI answer' : null}{f.manual ? ' — edited by you' : ''}.</p>
+                {!f.checked && <p>Trims and model years differ and AI answers can be wrong — compare the length, width and height with a spec sheet or measure the vehicle, and correct them if needed.</p>}
                 <label className="flex items-center gap-2 font-semibold cursor-pointer"><input type="checkbox" checked={!!f.checked} onChange={e=>setF(prev=>({ ...prev, checked:e.target.checked, checkedAt: e.target.checked ? new Date().toISOString() : '' }))} className="w-4 h-4 accent-emerald-600"/> I've checked these sizes</label>
               </div>)}
             {best && <p className="text-xs text-gray-500">Typed by hand. <button onClick={()=>setF(prev=>({ ...prev, ...fromList(best) }))} className="underline text-blue-700 font-semibold">Fill in {sjVehicleLabel(best)} automatically</button></p>}
@@ -26867,9 +26992,9 @@ function SjVehicleLookupModal({ vs, setCalcSettings, pkg, initial, onFill, onClo
               <div className="flex flex-wrap gap-1">{SJ_VEHICLE_PACKAGES.map(x=>(<button key={x.id} onClick={()=>setP(x.id)} className={'px-3 py-1.5 rounded-lg text-xs font-bold border '+(p===x.id?'bg-brand-500 text-white border-brand-500':'bg-white text-gray-600 border-gray-200')}>{x.short}</button>))}</div></div>
             {preview && (
               <div className="border border-gray-200 rounded-xl overflow-hidden">
-                <p className="bg-gray-50 px-3 py-1.5 text-[11px] font-black text-gray-500 uppercase tracking-wide border-b">Panels that will be filled in{preview.isOverride?' · your measured sizes':''}</p>
+                <p className="bg-gray-50 px-3 py-1.5 text-[11px] font-black text-gray-500 uppercase tracking-wide border-b">Panels that will be filled in{preview.isOverride?' · your measured sizes':''}{!preview.isOverride && preview.lines.some(l=>l.ai) ? ' · '+preview.lines.filter(l=>l.ai).length+' sizes from the AI answer' : ''}</p>
                 <table className="w-full text-xs"><tbody>
-                  {preview.lines.map((l,i)=>(<tr key={i} className="border-t first:border-t-0"><td className="px-3 py-1 text-gray-700">{l.desc}</td><td className="px-2 py-1 text-right tabular-nums">{l.w} × {l.h}</td><td className="px-2 py-1 text-right text-gray-400">× {l.qty}</td></tr>))}
+                  {preview.lines.map((l,i)=>(<tr key={i} className="border-t first:border-t-0"><td className="px-3 py-1 text-gray-700">{l.desc}{l.ai && <span className="ml-1 text-[10px] font-bold text-violet-700 bg-violet-50 border border-violet-200 rounded px-1">AI</span>}</td><td className="px-2 py-1 text-right tabular-nums">{l.w} × {l.h}</td><td className="px-2 py-1 text-right text-gray-400">× {l.qty}</td></tr>))}
                 </tbody></table>
                 <p className="px-3 py-1.5 border-t bg-gray-50 text-[11px] text-gray-500">{sjFmtN(net)} m² visible · bleed {preview.trimMm} mm per side added in the calculator · hours {preview.hours.design} / {preview.hours.production} / {preview.hours.install} (design / production / fitting)</p>
               </div>)}
@@ -27147,9 +27272,9 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
                   <button onClick={()=>loadVehicle(veh.vehicleId, veh.pkg, true, vehLookup)} disabled={!materials.length} className="rounded-xl px-3 py-2 font-bold bg-gray-800 text-white disabled:opacity-40">↻ Load panels & hours</button>
                   <button onClick={saveVehicleDefault} className="rounded-xl px-3 py-2 font-bold bg-white border border-gray-200 text-gray-700 hover:border-brand-300">{vehLookup ? '💾 Save measured sizes for '+sjVehicleLabel(vehLookup) : '💾 Save as default for this vehicle'}</button>
                   {vehPreset && vehPreset.isOverride && <><span className="text-blue-700 font-semibold">{vehLookup ? 'Using your measured sizes' : 'Using your saved default'}</span><button onClick={resetVehicleDefault} className="underline text-gray-500">{vehLookup ? 'worked-out sizes' : 'built-in preset'}</button></>}
-                  {vehLookup && !vehPreset.isOverride && <span className="text-gray-500">Sizes worked out from {vehLookup.L} × {vehLookup.W} × {vehLookup.H} mm ({(SJ_BODY_TYPES[vehLookup.body]||{}).label}) — measure the vehicle before ordering</span>}
+                  {vehLookup && !vehPreset.isOverride && <span className="text-gray-500">{vehPreset.lines.some(l=>l.ai) ? 'Panel sizes from the AI answer, the rest worked out from ' : 'Sizes worked out from '}{vehLookup.L} × {vehLookup.W} × {vehLookup.H} mm ({(SJ_BODY_TYPES[vehLookup.body]||{}).label}) — measure the vehicle before ordering</span>}
                   {vehLookup && !vehLookupChecked && <span className="inline-flex items-center gap-2 rounded-lg bg-amber-50 border border-amber-300 text-amber-900 px-2 py-1 font-semibold">⚠ Vehicle sizes not checked yet
-                    <a href={sjCarsCoZaUrl(vehLookup)} target="_blank" rel="noopener noreferrer" className="underline font-bold">check specs ↗</a>
+                    <button onClick={()=>setShowLookup(true)} className="underline font-bold">🤖 check with AI</button>
                     <button onClick={markLookupChecked} className="rounded-md px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold">✓ Mark as checked</button></span>}
                   {vehLookup && vehLookupChecked && vehLookup.source && vehLookup.source!=='manual' && <span className="text-emerald-700 font-semibold">✓ Vehicle sizes checked</span>}
                   <button onClick={()=>setShowPriceList(true)} className="ml-auto rounded-xl px-3 py-2 font-bold bg-brand-500 hover:bg-brand-600 text-white">📋 “From” price list</button>
@@ -27364,7 +27489,7 @@ function SignJobCalc({ kind, savedCalcs, setSavedCalcs, calcMaterials, setCalcMa
       {compareLine && (()=>{ const live = lines.find(l=>l.id===compareLine.id) || compareLine; return (
         <SjCompareModal line={live} current={matById(live.materialId)} materials={materials} rates={rates} trimMm={job.trimMm}
           onUse={id=>{ updLine(live.id,'materialId',id); setCompareLine(null); }} onClose={()=>setCompareLine(null)}/>); })()}
-      {showLookup && <SjVehicleLookupModal vs={vs} setCalcSettings={setCalcSettings} pkg={veh.pkg} initial={vehLookup ? { make:vehLookup.make, model:vehLookup.model, year:vehLookup.year, body:vehLookup.body, L:String(vehLookup.L), W:String(vehLookup.W), H:String(vehLookup.H), auto: vehLookup.source && vehLookup.source!=='manual' ? vehLookup.key : '', source: vehLookup.source||'', manual:false, checked: vehLookupChecked, checkedAt: vehLookup.checkedAt||'' } : null}
+      {showLookup && <SjVehicleLookupModal vs={vs} setCalcSettings={setCalcSettings} pkg={veh.pkg} initial={vehLookup ? { make:vehLookup.make, model:vehLookup.model, year:vehLookup.year, body:vehLookup.body, L:String(vehLookup.L), W:String(vehLookup.W), H:String(vehLookup.H), auto: vehLookup.source && vehLookup.source!=='manual' ? vehLookup.key : '', source: vehLookup.source||'', manual:false, checked: vehLookupChecked, checkedAt: vehLookup.checkedAt||'', panelSizes: vehLookup.panelSizes, ai: vehLookup.source==='ai' } : null}
         onFill={(lk, pkg)=>{ setShowLookup(false); loadVehicle(veh.vehicleId, pkg, true, lk); }} onClose={()=>setShowLookup(false)}/>}
       {showPriceList && <SjVehiclePriceList materials={materials} rates={rates} calcSettings={calcSettings} setCalcSettings={setCalcSettings} onClose={()=>setShowPriceList(false)}/>}
 
