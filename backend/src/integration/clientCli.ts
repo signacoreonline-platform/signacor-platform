@@ -115,8 +115,9 @@ async function main(): Promise<void> {
     );
     console.log('');
     console.log('  Owner-writer client ready. Store these on the CORE-AGENTS web service (core-agents) only:');
-    console.log(`    SIGNACORE_WRITE_CLIENT_ID=${clientId}`);
-    console.log(`    SIGNACORE_WRITE_API_KEY=${secret}`);
+    // CORE-AGENTS reads these two names (NOT SIGNACORE_WRITE_*, which belong to its separate draft-quote client).
+    console.log(`    SIGNACORE_OWNER_WRITER_CLIENT_ID=${clientId}`);
+    console.log(`    SIGNACORE_OWNER_WRITER_API_KEY=${secret}`);
     console.log(`  Companies it may change: ${companies.join(', ')}. Scopes: ${scopes.join(', ')}`);
     console.log('  This secret is shown ONCE and is not stored. If lost, run "rotate".');
     console.log('');

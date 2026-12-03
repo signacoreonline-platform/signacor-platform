@@ -410,7 +410,7 @@ export function purchaseOrderView(po: any, L: Loaded, suppliers: any[], detail: 
 
 export function inventoryView(it: any, L: Loaded, opts: { cost: boolean; pricing: boolean }) {
   return {
-    ref: productRef('inventory', it.id), id: String(it.id), sku: str(it.sku), name: str(it.name), category: str(it.cat ?? it.category), unit: str(it.unit),
+    ref: productRef('inventory', it.id), id: String(it.id), relId: it._relId != null ? Number(it._relId) : null, sku: str(it.sku), name: str(it.name), category: str(it.cat ?? it.category), unit: str(it.unit),
     stockOnHand: Number(it.stock) || 0, reorderLevel: Number(it.reorder) || 0, stockStatus: stockStatus('inventory', it), active: it.active !== false,
     reservedQty: null, availableToPromise: null, // not modelled in SignaCore
     supplierId: it.supplierId != null ? String(it.supplierId) : null,

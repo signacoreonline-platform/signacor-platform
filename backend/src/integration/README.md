@@ -331,17 +331,41 @@ same services, validation, numbering, transactions and `row_version` concurrency
 | `GET /write/purchase-orders/:id` | any (owner-writer) | Writable fields and `rowVersion` |
 | `POST /write/purchase-orders` | `purchasing:create` | A **DRAFT** PO from inventory items; names and costs from the inventory records (a caller cost is refused); SignaCore's PO number |
 | `PATCH /write/purchase-orders/:id` | `purchasing:update` | `notes`; status `draft → approved \| declined` only |
+| `GET /write/quotes/:id` | any (owner-writer) | Quote number, company, customer, status, total and `rowVersion` |
+| `PATCH /write/quotes/:id/status` | `quotes:status` | `draft → sent`; `draft\|sent → approved \| declined` (never lines, prices or discounts) |
+| `POST /write/quotes/:id/convert-to-job` | `jobs:create` | `convertQuoteToJob` — SignaCore job number and stock reservation; `expectedVersion` |
+| `POST /write/quotes/:id/invoice` | `invoices:create` | `createInvoiceFromQuote` — reuses an existing invoice; never sends |
+| `GET /write/invoices/:id` | any (owner-writer) | Status, payable, paid, outstanding and `rowVersion` |
+| `POST /write/invoices/:id/cancel` | `invoices:cancel` | `cancelInvoice` with a required `reason` — never deletes; refused where the dashboard refuses (e.g. paid) |
+| `GET /write/payment-owners/:type/:id` | any (owner-writer) | Chain payment position of an invoice, job or quote plus a `stateToken` |
+| `POST /write/payments` | `payments:create` | `recordPayment` — EFT, Cash, Card, Cheque or Other (never Credit); needs `expectedState` = the `stateToken` reviewed |
+| `GET /write/credit-notes/:id` | any (owner-writer) | Amount, used, refunded, remaining |
+| `POST /write/credit-notes` | `creditnotes:create` | `createCreditNote` — `customerRef` required for customer notes; `reason` required |
+| `GET /write/suppliers/:id` | any (owner-writer) | Contact fields and `rowVersion` (never the bank account number) |
+| `POST /write/suppliers`, `PATCH /write/suppliers/:id` | `suppliers:write` | Allow-listed contact fields; a same-name supplier answers `409 POSSIBLE_DUPLICATE` |
+| `GET /write/inventory/:id` | any (owner-writer) | Stock on hand, reorder level and `rowVersion` |
+| `POST /write/inventory/:id/adjust` | `inventory:adjust` | `adjustInventoryStock` by `delta` with a `reason`; never below zero; never cost or price |
 
 Every mutation needs `Idempotency-Key`, `X-Confirmed-By` (428 `CONFIRMATION_REQUIRED` without it) and, where a record
 changes, `expectedVersion` (409 `STALE_VERSION` when it moved). A company outside the client's `write_company_codes`
-answers 404. Nothing here deletes, sends, records payments, changes prices, discounts, customers or users, or runs
-caller SQL. All requests are audited like the rest of the integration API.
+answers 404. A retried request with the same `Idempotency-Key` replays its first result before any state check, so a
+payment or cancellation that already went through is reported as done and never repeated; a payment is also bound to
+the `stateToken` the owner reviewed, so even a lost key record cannot record it twice. Nothing here deletes, sends
+documents or emails, applies credit, changes prices, discounts, costs, customers or users, or runs caller SQL. All
+requests are audited like the rest of the integration API (`confirmed_by` holds the owner approval).
 
-Set-up (after deploying the backend and running migration 020):
+The business-workflow routes and their scopes were added with `database/migrations/024_integration_owner_business_writes.sql`
+(`writeBusinessRoutes.ts`). An existing owner-writer keeps its four original scopes until a person grants the new ones
+with `add-scopes` (below). `add-scopes` keeps every scope the client already holds; `set-scopes` REPLACES the whole
+list, so use it only to withdraw scopes, naming every scope that should remain.
+
+Set-up (after deploying the backend and running migrations 020 and 024):
 
 ```
 node dist/integration/clientCli.js create-writer --client-id core-agents-writer --name "CORE-AGENTS (owner writes)" --companies 2
 node dist/integration/clientCli.js set-write-companies --client-id core-agents-writer --companies 2,4
+node dist/integration/clientCli.js list                                   # note the writer's current scopes first
+node dist/integration/clientCli.js add-scopes --client-id core-agents-writer --scopes quotes:status,jobs:create,invoices:cancel,payments:create,creditnotes:create,suppliers:write,inventory:adjust
 node dist/integration/clientCli.js revoke --client-id core-agents-writer        # switch it off at any time
 ```
 

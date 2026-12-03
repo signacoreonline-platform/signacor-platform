@@ -9,7 +9,7 @@
 import { Scope } from './scopes';
 
 export const API_VERSION = 'v1';
-export const SCHEMA_VERSION = '2026-11-23.1';
+export const SCHEMA_VERSION = '2026-12-03.1';
 
 export interface FieldDef { name: string; type: string; description: string; detailOnly?: boolean }
 export interface ReadType {
@@ -129,7 +129,7 @@ export const READ_TYPES: ReadType[] = [
   {
     type: 'inventory', label: 'Stock', scope: 'inventory:read', companyScoped: false, idField: 'id', numberField: 'sku', updatedAtField: 'updatedAt',
     list: { path: '/read/inventory', filters: [...COMMON_LIST, 'includeInactive', 'lowStock'], paginated: true },
-    fields: [f('ref', 'string', 'Stock reference'), f('id', 'string', 'Id'), f('sku', 'string|null', 'SKU'), f('name', 'string|null', 'Name'), f('category', 'string|null', 'Category'), f('unit', 'string|null', 'Unit'), f('stockOnHand', 'number', 'Recorded on hand'),
+    fields: [f('ref', 'string', 'Stock reference'), f('relId', 'number|null', 'Relational id (used by owner stock adjustments and purchase orders)'), f('id', 'string', 'Id'), f('sku', 'string|null', 'SKU'), f('name', 'string|null', 'Name'), f('category', 'string|null', 'Category'), f('unit', 'string|null', 'Unit'), f('stockOnHand', 'number', 'Recorded on hand'),
       f('reorderLevel', 'number', 'Reorder level (0 = not set)'), f('stockStatus', 'string', 'ok | low | out_of_stock | no_threshold'), f('active', 'boolean', 'Active'), f('reservedQty', 'null', 'Not recorded by SignaCore'), f('availableToPromise', 'null', 'Not recorded by SignaCore'),
       f('supplierId', 'string|null', 'Default supplier'), f('costExVat', 'number', 'Cost (needs purchasing:read)'), f('sellExVat', 'number', 'Selling price (needs pricing:read)'), ...stampsF],
     relations: [{ field: 'supplierId', to: 'suppliers', by: 'id' }],

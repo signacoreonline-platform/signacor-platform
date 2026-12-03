@@ -52,6 +52,14 @@ export const KNOWN_SCOPES = [
   'invoices:create',    // create the invoice for a completed job (ensureInvoiceForJob: idempotent, one invoice per job)
   'purchasing:create',  // create a DRAFT purchase order from inventory items (cost and names from the inventory record)
   'purchasing:update',  // a PO's notes; approve or decline a DRAFT purchase order
+  // Owner business workflows (migration 024, writeBusinessRoutes.ts) — same rules: owner-writer only, confirmed, idempotent.
+  'quotes:status',      // mark a quote sent, approved or declined (never edit its lines, prices or discounts)
+  'jobs:create',        // convert an approved quote to a job (convertQuoteToJob: SignaCore numbering + stock reservation)
+  'invoices:cancel',    // cancel (void) an invoice with a reason — never a delete; the audit trail is kept
+  'payments:create',    // record a received payment (EFT, Cash, Card, Cheque, Other) — never Credit, never a refund
+  'creditnotes:create', // raise a credit note (customer notes linked to a customer)
+  'suppliers:write',    // create a supplier / change its contact fields (never the bank account number)
+  'inventory:adjust',   // adjust stock on hand by a confirmed number of units (never cost or selling price)
 ] as const;
 export type Scope = (typeof KNOWN_SCOPES)[number];
 
@@ -67,10 +75,12 @@ export const DEFAULT_SCOPES: readonly Scope[] = [
 ];
 
 /** Every scope that writes anything. A read-only client may never hold one (also a DB CHECK, migration 018). */
-export const WRITE_SCOPES: readonly Scope[] = ['customer:create', 'customer:update', 'quote:create', 'quote:update', 'jobs:update', 'invoices:create', 'purchasing:create', 'purchasing:update'];
+export const WRITE_SCOPES: readonly Scope[] = ['customer:create', 'customer:update', 'quote:create', 'quote:update', 'jobs:update', 'invoices:create', 'purchasing:create', 'purchasing:update',
+  'quotes:status', 'jobs:create', 'invoices:cancel', 'payments:create', 'creditnotes:create', 'suppliers:write', 'inventory:adjust'];
 
 /** What `clientCli create-writer` may grant, and the only scopes an owner-writer client can hold (also a DB CHECK, 020). */
-export const OWNER_WRITE_SCOPES: readonly Scope[] = ['jobs:update', 'invoices:create', 'purchasing:create', 'purchasing:update'];
+export const OWNER_WRITE_SCOPES: readonly Scope[] = ['jobs:update', 'invoices:create', 'purchasing:create', 'purchasing:update',
+  'quotes:status', 'jobs:create', 'invoices:cancel', 'payments:create', 'creditnotes:create', 'suppliers:write', 'inventory:adjust'];
 
 /** What `clientCli create-reader` grants when --scopes is omitted: read only, nothing that writes. */
 export const OWNER_READ_SCOPES: readonly Scope[] = [
